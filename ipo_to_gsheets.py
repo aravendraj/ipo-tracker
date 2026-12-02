@@ -588,20 +588,17 @@ def calc_pct_change(current_val, base_val):
 
 
 def check_valid_record(rec):
-    """Returns (is_valid, reason). Keeps rows with core listing & current price data."""
     if rec.get("Exchange / Symbol") in ("", None, "Not Found"):
         return False, "Exchange/Symbol Not Found"
-    for key in ["Company Name", "Listing Date"]:
-        val = rec.get(key)
-        if val is None or val == "":
-            return False, f"Missing {key}"
-    has_ipo_or_listing = (rec.get("IPO Price") not in ("", None)) or (
-        rec.get("IPO Listing Day Closure Price") not in ("", None)
-    )
-    if not has_ipo_or_listing:
-        return False, "Missing both IPO Price and Listing Close"
-    if rec.get("Today's Close") in ("", None):
-        return False, "Missing Today's Close"
+    name = str(rec.get("Company Name") or "").strip()
+    if not name or re.fullmatch(r"[A-Z0-9]{6,10}", name):
+        return False, "Missing or raw symbol Company Name"
+    if not rec.get("Listing Date"):
+        return False, "Missing Listing Date"
+    if rec.get("IPO Price") in ("", None):
+        return False, "Missing IPO Price"
+    if rec.get("Today's Close") in ("", None) and rec.get("IPO Listing Day Closure Price") in ("", None):
+        return False, "Missing both Today's Close and Listing Close"
     return True, "OK"
 
 
@@ -746,6 +743,9 @@ def main():
                 exchange_tag = f"NSE:{nse_symbol}"
             elif bse_code_hint:
                 exchange_tag = f"BSE:{bse_code_hint}"
+
+        if today_close == "" and close_p != "":
+            today_close = close_p
 
         if nse_symbol and nse_symbol in exact_symbols:
             final_segment = exact_symbols[nse_symbol]["segment"]
