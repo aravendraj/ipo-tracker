@@ -48,9 +48,6 @@ def normalize_company_name(name):
 
 
 def get_combined_nse_symbol_map():
-    """
-    Loads NSE Mainboard (EQUITY_L.csv) and NSE Emerge SME (SME_EQUITY_L.csv) master lists.
-    """
     urls = [
         ("Mainboard", "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"),
         ("SME", "https://nsearchives.nseindia.com/content/equities/SME_EQUITY_L.csv"),
@@ -162,10 +159,6 @@ def fetch_from_nse_api(session, days=90):
 
 
 def download_nse_bhavcopy_for_date(dt):
-    """
-    Downloads NSE's official EOD UDiFF Bhavcopy CSV for a given date.
-    Contains Open and Close for all Mainboard (EQ/BE) and SME (SM/ST) stocks.
-    """
     date_str = dt.strftime("%Y%m%d")
     url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{date_str}_F_0000.csv.zip"
     try:
@@ -190,9 +183,6 @@ def download_nse_bhavcopy_for_date(dt):
 
 
 def get_latest_bhavcopy_map():
-    """
-    Finds the most recent trading day's NSE Bhavcopy (checks back up to 7 days for weekends/holidays).
-    """
     for offset in range(0, 8):
         check_dt = datetime.now() - timedelta(days=offset)
         if check_dt.weekday() >= 5:
@@ -205,9 +195,6 @@ def get_latest_bhavcopy_map():
 
 
 def fetch_nse_quote_cmp(session, symbol):
-    """
-    Tries NSE's live quote-equity API for Current Market Price.
-    """
     if not symbol:
         return None
     try:
@@ -225,4 +212,96 @@ def fetch_nse_quote_cmp(session, symbol):
 
 
 def compute_anchor_lockin_dates(allotment_dt, listing_dt):
-    base_dt = allotment_dt if pd.notna(allotment
+    base_dt = allotment_dt if pd.notna(allotment_dt) else (listing_dt - timedelta(days=1))
+    lockin_50 = base_dt + timedelta(days=30)
+    lockin_100 = base_dt + timedelta(days=90)
+    return lockin_50.strftime(DATE_FORMAT), lockin_100.strftime(DATE_FORMAT)
+
+
+def export_to_google_sheets(df):
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    raw_secret = os.environ.get("GCP_SERVICE_ACCOUNT_JSON")
+    if raw_secret:
+        creds = Credentials.from_service_account_info(json.loads(raw_secret), scopes=scopes)
+    else:
+        creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=scopes)
+
+    client = gspread.authorize(creds)
+    spreadsheet = client.open(GOOGLE_SHEET_NAME)
+    try:
+        worksheet = spreadsheet.worksheet(WORKSHEET_TAB_NAME)
+    except gspread.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title=WORKSHEET_TAB_NAME, rows="500", cols="15")
+
+    clean_df = df.fillna("")
+    rows_to_write = [clean_df.columns.tolist()] + clean_df.values.tolist()
+
+    worksheet.clear()
+    worksheet.update(range_name="A1", values=rows_to_write, value_input_option="RAW")
+
+
+def main():
+    session = create_nse_session()
+    exact_symbols, name_to_symbol = get_combined_nse_symbol_map()
+    df_ipos = fetch_from_nse_api(session, days=LOOKBACK_DAYS)
+
+    listing_bhavcopy_cache = {}
+    latest_bhavcopy = get_latest_bhavcopy_map()
+
+    output_rows = []
+    for _, row in df_ipos.iterrows():
+        raw_sym = str(row.get("Symbol") or "").strip().upper()
+        company = row["Company Name"]
+        ipo_price = row["IPO Price"]
+        allotment_dt = row["Allotment Date"]
+        listing_dt = row["Listing Date"]
+
+        nse_symbol = None
+        if raw_sym in exact_symbols:
+            nse_symbol = raw_sym
+        elif company.upper() in exact_symbols:
+            nse_symbol = company.upper()
+        else:
+            clean_q = normalize_company_name(company)
+            nse_symbol = name_to_symbol.get(clean_q)
+
+        official_name = exact_symbols[nse_symbol]["name"] if nse_symbol in exact_symbols else company
+
+        iso_date_key = listing_dt.strftime("%Y-%m-%d")
+        if iso_date_key not in listing_bhavcopy_cache:
+            listing_bhavcopy_cache[iso_date_key] = download_nse_bhavcopy_for_date(listing_dt) or {}
+            time.sleep(0.25)
+
+        listing_prices = listing_bhavcopy_cache[iso_date_key].get(nse_symbol) if nse_symbol else None
+        open_p = listing_prices[0] if listing_prices else ""
+        close_p = listing_prices[1] if listing_prices else ""
+
+        cmp = fetch_nse_quote_cmp(session, nse_symbol)
+        if cmp is None and nse_symbol and nse_symbol in latest_bhavcopy:
+            cmp = latest_bhavcopy[nse_symbol][1]
+        if cmp is None:
+            cmp = ""
+
+        anchor_50_end, anchor_100_end = compute_anchor_lockin_dates(allotment_dt, listing_dt)
+
+        output_rows.append({
+            "Company Name": official_name,
+            "NSE Symbol": nse_symbol or "Not Found",
+            "IPO Price": round(float(ipo_price), 2) if pd.notna(ipo_price) else "",
+            "Listing Date": listing_dt.strftime(DATE_FORMAT),
+            "IPO Listing Day Open Price": open_p,
+            "IPO Listing Day Closure Price": close_p,
+            "Current Market Price": cmp,
+            "Anchor Investor 50% Lock-in End Date": anchor_50_end,
+            "Anchor Investor Remaining 50% Lock-in End Date": anchor_100_end,
+        })
+        time.sleep(0.2)
+
+    export_to_google_sheets(pd.DataFrame(output_rows))
+
+
+if __name__ == "__main__":
+    main()
