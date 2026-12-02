@@ -36,11 +36,19 @@ def normalize_company_name(name):
 
 
 def get_combined_nse_symbol_map():
+    """
+    Returns two maps:
+    1. exact_symbols: set of all valid NSE Mainboard & SME symbols (e.g. 'MAHACOAL')
+    2. name_to_symbol: full company name -> symbol
+    3. symbol_to_full_name: symbol -> official company name (for verification)
+    """
     urls = [
         ("Mainboard", "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"),
         ("SME", "https://nsearchives.nseindia.com/content/equities/SME_EQUITY_L.csv"),
     ]
-    symbol_map = {}
+    exact_symbols = set()
+    name_to_symbol = {}
+    symbol_to_full_name = {}
 
     for segment, url in urls:
         try:
@@ -50,21 +58,21 @@ def get_combined_nse_symbol_map():
             df.columns = [c.strip() for c in df.columns]
 
             for _, row in df.iterrows():
-                raw_name = str(row.get("NAME OF COMPANY", ""))
-                symbol = str(row.get("SYMBOL", "")).strip()
-                clean_key = normalize_company_name(raw_name)
-                if clean_key and symbol:
-                    symbol_map[clean_key] = {"symbol": symbol, "segment": segment}
+                raw_name = str(row.get("NAME OF COMPANY", "")).strip()
+                symbol = str(row.get("SYMBOL", "")).strip().upper()
+                if symbol:
+                    exact_symbols.add(symbol)
+                    symbol_to_full_name[symbol] = raw_name
+                    clean_key = normalize_company_name(raw_name)
+                    if clean_key:
+                        name_to_symbol[clean_key] = symbol
         except Exception as e:
             print(f"Warning loading {segment} list: {e}")
 
-    return symbol_map
+    return exact_symbols, name_to_symbol, symbol_to_full_name
 
 
 def fetch_from_nse_api(days=90):
-    """
-    Fetches recent IPOs from NSE's public issue endpoints using a session cookie.
-    """
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -74,7 +82,6 @@ def fetch_from_nse_api(days=90):
         "Referer": "https://www.nseindia.com/market-data/all-upcoming-issues-ipo",
     })
 
-    # Visit main page first to establish session cookies
     session.get("https://www.nseindia.com/", timeout=15)
 
     endpoints = [
@@ -99,10 +106,11 @@ def fetch_from_nse_api(days=90):
                 if not isinstance(item, dict):
                     continue
 
-                company = (
+                raw_symbol = str(item.get("symbol") or "").strip().upper()
+                company = str(
                     item.get("companyName")
                     or item.get("comName")
-                    or item.get("symbol")
+                    or raw_symbol
                     or ""
                 ).strip()
                 if not company:
@@ -135,12 +143,13 @@ def fetch_from_nse_api(days=90):
                 )
                 allotment_dt = pd.to_datetime(allotment_raw, errors="coerce")
 
-                key = (normalize_company_name(company), listing_dt.strftime("%Y-%m-%d"))
+                key = (raw_symbol or normalize_company_name(company), listing_dt.strftime("%Y-%m-%d"))
                 if key in seen:
                     continue
                 seen.add(key)
 
                 records.append({
+                    "Symbol": raw_symbol,
                     "Company Name": company,
                     "IPO Price": issue_price,
                     "Allotment Date": allotment_dt,
@@ -153,127 +162,27 @@ def fetch_from_nse_api(days=90):
     return pd.DataFrame(records)
 
 
-def scrape_exact_allotment_date(detail_url):
-    if not detail_url:
-        return None
-    try:
-        resp = requests.get(detail_url, headers=BROWSER_HEADERS, timeout=12)
-        soup = BeautifulSoup(resp.text, "lxml")
-        for tr in soup.find_all("tr"):
-            cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-            if len(cells) >= 2 and any(k in cells[0].lower() for k in ["basis of allotment", "allotment date"]):
-                parsed = pd.to_datetime(cells[1], errors="coerce")
-                if pd.notna(parsed):
-                    return parsed
-    except Exception:
-        pass
-    return None
+def resolve_yahoo_ticker(raw_symbol, company_name, exact_symbols, name_to_symbol):
+    # 1. BEST: Direct exact match on the official NSE symbol (e.g. MAHACOAL -> MAHACOAL.NS)
+    clean_sym = str(raw_symbol or "").strip().upper()
+    if clean_sym and clean_sym in exact_symbols:
+        return f"{clean_sym}.NS"
 
+    # If the company name itself is an exact NSE symbol (like 'MAHACOAL' or 'ZETWERK')
+    upper_comp = str(company_name or "").strip().upper()
+    if upper_comp in exact_symbols:
+        return f"{upper_comp}.NS"
 
-def fetch_from_chittorgarh(days=90):
-    current_year = datetime.now().year
-    url = f"https://www.chittorgarh.com/report/ipo-in-india-list-main-board-sme/82/?year={current_year}"
-
-    resp = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "lxml")
-
-    target_table = None
-    for tbl in soup.find_all("table"):
-        header_text = re.sub(r"\s+", " ", tbl.get_text(" ", strip=True).lower())
-        if "company" in header_text and ("listing" in header_text or "issue price" in header_text):
-            target_table = tbl
-            break
-
-    if target_table is None:
-        return pd.DataFrame()
-
-    headers = [re.sub(r"\s+", " ", th.get_text(" ", strip=True)).strip().lower() for th in target_table.find_all("th")]
-    col_company_idx = next((i for i, h in enumerate(headers) if "company" in h), 0)
-    col_listing_idx = next((i for i, h in enumerate(headers) if "listing" in h), None)
-    col_price_idx = next((i for i, h in enumerate(headers) if "issue" in h or "price" in h), None)
-    col_exchange_idx = next((i for i, h in enumerate(headers) if "exchange" in h), None)
-
-    if col_listing_idx is None:
-        return pd.DataFrame()
-
-    cutoff_date = datetime.now() - timedelta(days=days)
-    today = datetime.now()
-    ipo_records = []
-
-    for tr in target_table.find_all("tr")[1:]:
-        tds = tr.find_all("td")
-        if len(tds) <= max(col_company_idx, col_listing_idx):
-            continue
-
-        listing_dt = pd.to_datetime(tds[col_listing_idx].get_text(" ", strip=True), errors="coerce")
-        if pd.isna(listing_dt) or not (cutoff_date <= listing_dt <= today):
-            continue
-
-        company_cell = tds[col_company_idx]
-        company_name = company_cell.get_text(" ", strip=True).replace(" IPO", "").strip()
-        link_tag = company_cell.find("a", href=True)
-        detail_url = (
-            f"https://www.chittorgarh.com{link_tag['href']}"
-            if link_tag and link_tag["href"].startswith("/")
-            else (link_tag["href"] if link_tag else None)
-        )
-
-        issue_price = None
-        if col_price_idx is not None and col_price_idx < len(tds):
-            price_raw = tds[col_price_idx].get_text(" ", strip=True).replace(",", "")
-            price_nums = re.findall(r"\d+(?:\.\d+)?", price_raw)
-            issue_price = float(price_nums[-1]) if price_nums else None
-
-        exchange = tds[col_exchange_idx].get_text(" ", strip=True) if (col_exchange_idx is not None and col_exchange_idx < len(tds)) else "NSE"
-        exact_allotment_dt = scrape_exact_allotment_date(detail_url)
-        time.sleep(0.25)
-
-        ipo_records.append({
-            "Company Name": company_name,
-            "IPO Price": issue_price,
-            "Allotment Date": exact_allotment_dt,
-            "Listing Date": listing_dt,
-            "Exchange": exchange,
-        })
-
-    return pd.DataFrame(ipo_records)
-
-
-def fetch_recent_ipos_with_allotment(days=90):
-    df_nse = fetch_from_nse_api(days=days)
-    if not df_nse.empty:
-        print(f"Fetched {len(df_nse)} IPOs from NSE API.")
-        return df_nse
-
-    df_ch = fetch_from_chittorgarh(days=days)
-    if not df_ch.empty:
-        print(f"Fetched {len(df_ch)} IPOs from Chittorgarh.")
-        return df_ch
-
-    raise RuntimeError("Unable to fetch IPO list from NSE API or Chittorgarh.")
-
-
-def resolve_yahoo_ticker(company_name, exchange, nse_map):
+    # 2. Exact full company name match (no loose substring guessing!)
     clean_query = normalize_company_name(company_name)
+    if clean_query in name_to_symbol:
+        return f"{name_to_symbol[clean_query]}.NS"
 
-    if clean_query in nse_map:
-        return f"{nse_map[clean_query]['symbol']}.NS"
-
-    for key, info in nse_map.items():
-        if len(clean_query) >= 6 and (clean_query in key or key in clean_query):
-            return f"{info['symbol']}.NS"
-
+    # 3. Fallback: Yahoo Finance Search API
     try:
         q = requests.utils.quote(company_name)
         search_url = f"https://query2.finance.yahoo.com/v1/finance/search?q={q}"
         res = requests.get(search_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8).json()
-        preferred_suffix = ".BO" if ("bse" in exchange.lower() and "nse" not in exchange.lower()) else ".NS"
-
-        for quote in res.get("quotes", []):
-            sym = quote.get("symbol", "")
-            if sym.endswith(preferred_suffix):
-                return sym
         for quote in res.get("quotes", []):
             sym = quote.get("symbol", "")
             if sym.endswith(".NS") or sym.endswith(".BO"):
@@ -289,8 +198,15 @@ def fetch_market_prices(ticker, listing_dt):
         return None, None, None
     try:
         stock = yf.Ticker(ticker)
+        # Fetch strictly starting ON the listing date
         hist = stock.history(start=listing_dt.strftime("%Y-%m-%d"))
         if hist.empty:
+            return None, None, None
+
+        # Verify the first bar in Yahoo Finance actually matches the Listing Date (within 3 days)
+        first_bar_date = hist.index[0].tz_localize(None)
+        if abs((first_bar_date - listing_dt).days) > 4:
+            # If Yahoo returned prices from months/years before the IPO, it matched the wrong stock!
             return None, None, None
 
         listing_open = round(float(hist.iloc[0]["Open"]), 2)
@@ -334,23 +250,27 @@ def export_to_google_sheets(df):
 
 
 def main():
-    nse_map = get_combined_nse_symbol_map()
-    df_ipos = fetch_recent_ipos_with_allotment(days=LOOKBACK_DAYS)
+    exact_symbols, name_to_symbol, symbol_to_full_name = get_combined_nse_symbol_map()
+    df_ipos = fetch_from_nse_api(days=LOOKBACK_DAYS)
 
     output_rows = []
     for _, row in df_ipos.iterrows():
+        raw_sym = row.get("Symbol", "")
         company = row["Company Name"]
         ipo_price = row["IPO Price"]
         allotment_dt = row["Allotment Date"]
         listing_dt = row["Listing Date"]
-        exchange = row["Exchange"]
 
-        ticker = resolve_yahoo_ticker(company, exchange, nse_map)
+        ticker = resolve_yahoo_ticker(raw_sym, company, exact_symbols, name_to_symbol)
+        clean_nse_sym = ticker.replace(".NS", "").replace(".BO", "") if ticker else ""
+        official_name = symbol_to_full_name.get(clean_nse_sym, company)
+
         open_p, close_p, cmp = fetch_market_prices(ticker, listing_dt)
         anchor_50_end, anchor_100_end = compute_anchor_lockin_dates(allotment_dt, listing_dt)
 
         output_rows.append({
-            "Company Name": company,
+            "Company Name": official_name,
+            "Matched Ticker": ticker or "Not Found",
             "IPO Price": ipo_price if pd.notna(ipo_price) else "",
             "Listing Date": listing_dt.strftime("%Y-%m-%d"),
             "IPO Listing Day Open Price": open_p if open_p is not None else "",
