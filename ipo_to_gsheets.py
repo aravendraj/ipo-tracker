@@ -103,7 +103,6 @@ def get_combined_nse_symbol_map():
 
 
 def get_bse_scrip_map():
-    """Loads BSE equity scrip master entries including group/segment hints."""
     urls = [
         "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=&Scripcode=&industry=&segment=Equity&status=Active",
         "https://m.bseindia.com/StockReach/GetScripData.aspx",
@@ -296,60 +295,61 @@ def fetch_from_chittorgarh_ipo(start_dt):
             if resp.status_code != 200:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
-            table = soup.find("table")
-            if not table:
+            tables = soup.find_all("table")
+            if not tables:
                 continue
 
-            headers = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
-            if not headers:
-                first_tr = table.find("tr")
-                if first_tr:
-                    headers = [td.get_text(" ", strip=True).lower() for td in first_tr.find_all(["td", "th"])]
+            for table in tables:
+                headers = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
+                if not headers:
+                    first_tr = table.find("tr")
+                    if first_tr:
+                        headers = [td.get_text(" ", strip=True).lower() for td in first_tr.find_all(["td", "th"])]
 
-            name_idx = next((i for i, h in enumerate(headers) if "company" in h or "issuer" in h or "ipo" in h), 0)
-            list_idx = next((i for i, h in enumerate(headers) if "listing" in h or "list" in h), None)
-            price_idx = next((i for i, h in enumerate(headers) if "issue" in h or "price" in h or "offer" in h), None)
+                name_idx = next((i for i, h in enumerate(headers) if "company" in h or "issuer" in h or "ipo" in h), 0)
+                list_idx = next((i for i, h in enumerate(headers) if "listing" in h or "list" in h), None)
+                price_idx = next((i for i, h in enumerate(headers) if "issue" in h or "price" in h or "offer" in h), None)
 
-            for tr in table.find_all("tr")[1:]:
-                cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-                if len(cols) <= name_idx:
-                    continue
-                company = re.sub(r"\s+IPO\s*$", "", cols[name_idx], flags=re.IGNORECASE).strip()
-                if not company:
-                    continue
+                for tr in table.find_all("tr")[1:]:
+                    cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                    if len(cols) <= name_idx:
+                        continue
+                    company = re.sub(r"\s+IPO\s*$", "", cols[name_idx], flags=re.IGNORECASE).strip()
+                    if not company:
+                        continue
 
-                listing_dt = pd.NaT
-                if list_idx is not None and list_idx < len(cols):
-                    listing_dt = pd.to_datetime(cols[list_idx], errors="coerce")
-                else:
-                    for c in cols:
-                        dt_try = pd.to_datetime(c, errors="coerce")
-                        if pd.notna(dt_try):
-                            listing_dt = dt_try
-                            break
+                    listing_dt = pd.NaT
+                    if list_idx is not None and list_idx < len(cols):
+                        listing_dt = pd.to_datetime(cols[list_idx], errors="coerce")
+                    else:
+                        for c in cols:
+                            dt_try = pd.to_datetime(c, errors="coerce")
+                            if pd.notna(dt_try):
+                                listing_dt = dt_try
+                                break
 
-                if pd.isna(listing_dt) or not (start_dt <= listing_dt <= today):
-                    continue
+                    if pd.isna(listing_dt) or not (start_dt <= listing_dt <= today):
+                        continue
 
-                issue_price = None
-                if price_idx is not None and price_idx < len(cols):
-                    nums = re.findall(r"\d+(?:\.\d+)?", cols[price_idx].replace(",", ""))
-                    if nums:
-                        issue_price = float(nums[-1])
+                    issue_price = None
+                    if price_idx is not None and price_idx < len(cols):
+                        nums = re.findall(r"\d+(?:\.\d+)?", cols[price_idx].replace(",", ""))
+                        if nums:
+                            issue_price = float(nums[-1])
 
-                key = (normalize_company_name(company), listing_dt.strftime("%Y-%m-%d"))
-                if key in seen:
-                    continue
-                seen.add(key)
+                    key = (normalize_company_name(company), listing_dt.strftime("%Y-%m-%d"))
+                    if key in seen:
+                        continue
+                    seen.add(key)
 
-                records.append({
-                    "Symbol": "",
-                    "Company Name": company,
-                    "IPO Price": issue_price,
-                    "Allotment Date": pd.NaT,
-                    "Listing Date": listing_dt,
-                    "Segment Hint": page_segment,
-                })
+                    records.append({
+                        "Symbol": "",
+                        "Company Name": company,
+                        "IPO Price": issue_price,
+                        "Allotment Date": pd.NaT,
+                        "Listing Date": listing_dt,
+                        "Segment Hint": page_segment,
+                    })
         except Exception as e:
             print(f"Chittorgarh IPO fetch warning ({url}): {e}")
 
@@ -379,7 +379,7 @@ def fetch_all_recent_ipos(session, start_dt):
         lambda r: seg_map.get((r["_norm_key"], r["_date_key"]), r["Segment Hint"]),
         axis=1,
     )
-    combined = combined.sort_values(by=["Listing Date", "Company Name"], ascending=[True, True])
+    combined = combined.sort_values(by=["Listing Date", "Company Name"], ascending=[False, True])
     return combined.drop(columns=["_norm_key", "_date_key"]).reset_index(drop=True)
 
 
@@ -587,6 +587,24 @@ def calc_pct_change(current_val, base_val):
         return ""
 
 
+def check_valid_record(rec):
+    """Returns (is_valid, reason). Keeps rows with core listing & current price data."""
+    if rec.get("Exchange / Symbol") in ("", None, "Not Found"):
+        return False, "Exchange/Symbol Not Found"
+    for key in ["Company Name", "Listing Date"]:
+        val = rec.get(key)
+        if val is None or val == "":
+            return False, f"Missing {key}"
+    has_ipo_or_listing = (rec.get("IPO Price") not in ("", None)) or (
+        rec.get("IPO Listing Day Closure Price") not in ("", None)
+    )
+    if not has_ipo_or_listing:
+        return False, "Missing both IPO Price and Listing Close"
+    if rec.get("Today's Close") in ("", None):
+        return False, "Missing Today's Close"
+    return True, "OK"
+
+
 def write_df_to_tab(spreadsheet, tab_name, df):
     try:
         worksheet = spreadsheet.worksheet(tab_name)
@@ -631,7 +649,8 @@ def main():
 
     mainboard_rows = []
     sme_rows = []
-    unmatched_logs = []
+    sme_candidates = 0
+    sme_excluded = []
 
     for _, row in df_ipos.iterrows():
         raw_sym = str(row.get("Symbol") or "").strip().upper()
@@ -737,10 +756,8 @@ def main():
         else:
             final_segment = "Mainboard"
 
-        if exchange_tag == "Not Found" or today_close == "":
-            unmatched_logs.append(
-                f"[{final_segment}] {official_name} (Listed: {listing_dt.strftime(DATE_FORMAT)}, Tag: {exchange_tag}, Close: {today_close or 'N/A'})"
-            )
+        if final_segment == "SME":
+            sme_candidates += 1
 
         ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) else ""
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
@@ -765,6 +782,13 @@ def main():
             "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
             "90-Day Window End Date": window_90_end,
         }
+
+        is_valid, reason = check_valid_record(record)
+        if not is_valid:
+            if final_segment == "SME":
+                sme_excluded.append(f"{official_name} ({listing_dt.strftime(DATE_FORMAT)}) -> {reason}")
+            time.sleep(0.15)
+            continue
 
         if final_segment == "SME":
             sme_rows.append(record)
@@ -792,20 +816,23 @@ def main():
 
     df_main = pd.DataFrame(mainboard_rows)
     if not df_main.empty:
-        df_main = df_main.sort_values(by=["_sort_dt", "Company Name"], ascending=[True, True])[columns]
+        df_main = df_main.sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
     else:
         df_main = pd.DataFrame(columns=columns)
 
     df_sme = pd.DataFrame(sme_rows)
     if not df_sme.empty:
-        df_sme = df_sme.sort_values(by=["_sort_dt", "Company Name"], ascending=[True, True])[columns]
+        df_sme = df_sme.sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
     else:
         df_sme = pd.DataFrame(columns=columns)
 
-    print(f"Prepared {len(df_main)} Mainboard IPOs and {len(df_sme)} SME IPOs starting from {START_DATE_STR}.")
-    if unmatched_logs:
-        print("Unmatched or partial price rows:")
-        for item in unmatched_logs:
+    print(
+        f"Exported {len(df_main)} Mainboard IPOs and {len(df_sme)} SME IPOs "
+        f"(SME candidates seen: {sme_candidates}, excluded: {len(sme_excluded)})."
+    )
+    if sme_excluded:
+        print("SME exclusion reasons:")
+        for item in sme_excluded[:15]:
             print(f"  - {item}")
 
     export_split_sheets(df_main, df_sme)
