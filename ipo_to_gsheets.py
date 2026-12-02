@@ -173,3 +173,56 @@ def download_nse_bhavcopy_for_date(dt):
         if resp.status_code != 200:
             return None
         with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            csv_name = zf.namelist()[0]
+            with zf.open(csv_name) as f:
+                df = pd.read_csv(f)
+                df.columns = [c.strip() for c in df.columns]
+                price_dict = {}
+                for _, r in df.iterrows():
+                    sym = str(r.get("TckrSymb", "")).strip().upper()
+                    opn = pd.to_numeric(r.get("OpnPric"), errors="coerce")
+                    cls = pd.to_numeric(r.get("ClsPric"), errors="coerce")
+                    if sym and pd.notna(opn) and pd.notna(cls):
+                        price_dict[sym] = (round(float(opn), 2), round(float(cls), 2))
+                return price_dict
+    except Exception:
+        return None
+
+
+def get_latest_bhavcopy_map():
+    """
+    Finds the most recent trading day's NSE Bhavcopy (checks back up to 7 days for weekends/holidays).
+    """
+    for offset in range(0, 8):
+        check_dt = datetime.now() - timedelta(days=offset)
+        if check_dt.weekday() >= 5:
+            continue
+        bmap = download_nse_bhavcopy_for_date(check_dt)
+        if bmap:
+            print(f"Loaded latest NSE Bhavcopy for {check_dt.strftime(DATE_FORMAT)} ({len(bmap)} symbols).")
+            return bmap
+    return {}
+
+
+def fetch_nse_quote_cmp(session, symbol):
+    """
+    Tries NSE's live quote-equity API for Current Market Price.
+    """
+    if not symbol:
+        return None
+    try:
+        url = f"https://www.nseindia.com/api/quote-equity?symbol={requests.utils.quote(symbol)}"
+        r = session.get(url, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            price_info = data.get("priceInfo", {})
+            last_price = price_info.get("lastPrice") or price_info.get("close")
+            if last_price is not None:
+                return round(float(last_price), 2)
+    except Exception:
+        pass
+    return None
+
+
+def compute_anchor_lockin_dates(allotment_dt, listing_dt):
+    base_dt = allotment_dt if pd.notna(allotment
