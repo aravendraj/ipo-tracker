@@ -21,7 +21,11 @@ WORKSHEET_TAB_NAME = "Last_90_Days_IPOs"
 LOOKBACK_DAYS = 90
 DATE_FORMAT = "%d-%b-%Y"
 
-STOP_WORDS = {"the", "and", "of", "for", "co", "company", "corp", "corporation", "industries", "industry", "solutions", "services", "enterprises", "holdings", "ventures", "group"}
+STOP_WORDS = {
+    "the", "and", "of", "for", "co", "company", "corp", "corporation",
+    "industries", "industry", "solutions", "services", "enterprises",
+    "holdings", "ventures", "group",
+}
 
 NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -208,8 +212,13 @@ def download_nse_bhavcopy_for_date(dt):
                     sym = str(r.get("TckrSymb", "")).strip().upper()
                     opn = pd.to_numeric(r.get("OpnPric"), errors="coerce")
                     cls = pd.to_numeric(r.get("ClsPric"), errors="coerce")
+                    prev_cls = pd.to_numeric(r.get("PrvsClsgPric"), errors="coerce")
                     if sym and pd.notna(opn) and pd.notna(cls):
-                        price_dict[sym] = (round(float(opn), 2), round(float(cls), 2))
+                        price_dict[sym] = {
+                            "open": round(float(opn), 2),
+                            "close": round(float(cls), 2),
+                            "prev_close": round(float(prev_cls), 2) if pd.notna(prev_cls) else None,
+                        }
                 return price_dict
     except Exception:
         return None
@@ -235,6 +244,7 @@ def download_bse_bhavcopy_for_date(dt):
             code_col = next((c for c in ["SC_CODE", "FININSTRMID", "TCKRSYMB", "SCRIP CODE"] if c in df.columns), None)
             open_col = next((c for c in ["OPEN", "OPNPRIC", "OPEN PRICE"] if c in df.columns), None)
             close_col = next((c for c in ["CLOSE", "CLSPRIC", "CLOSE PRICE", "LAST"] if c in df.columns), None)
+            prev_col = next((c for c in ["PREVCLOSE", "PRVSCLSGPRIC", "PREV CLOSE"] if c in df.columns), None)
 
             if not (open_col and close_col and (name_col or code_col)):
                 continue
@@ -243,6 +253,7 @@ def download_bse_bhavcopy_for_date(dt):
             for _, r in df.iterrows():
                 opn = pd.to_numeric(r.get(open_col), errors="coerce")
                 cls = pd.to_numeric(r.get(close_col), errors="coerce")
+                prev_cls = pd.to_numeric(r.get(prev_col), errors="coerce") if prev_col else None
                 if pd.isna(opn) or pd.isna(cls):
                     continue
                 raw_name = str(r.get(name_col, "")).strip() if name_col else ""
@@ -251,6 +262,7 @@ def download_bse_bhavcopy_for_date(dt):
                 entry = {
                     "open": round(float(opn), 2),
                     "close": round(float(cls), 2),
+                    "prev_close": round(float(prev_cls), 2) if (prev_cls is not None and pd.notna(prev_cls)) else None,
                     "code": code_val,
                     "name": raw_name,
                     "tokens": significant_tokens(raw_name),
@@ -295,31 +307,42 @@ def match_bse_entry(company_name, bse_map):
     return best_entry
 
 
-def get_latest_bhavcopy_maps():
-    latest_nse = {}
-    latest_bse = {}
-    for offset in range(0, 8):
+def get_two_latest_bhavcopy_maps():
+    """
+    Returns ((latest_nse, latest_nse_dt), (prev_nse, prev_nse_dt), (latest_bse, latest_bse_dt), (prev_bse, prev_bse_dt))
+    across the most recent trading days.
+    """
+    nse_snapshots = []
+    bse_snapshots = []
+
+    for offset in range(0, 12):
         check_dt = datetime.now() - timedelta(days=offset)
         if check_dt.weekday() >= 5:
             continue
-        if not latest_nse:
+        if len(nse_snapshots) < 2:
             nmap = download_nse_bhavcopy_for_date(check_dt)
             if nmap:
-                latest_nse = nmap
-                print(f"Loaded latest NSE Bhavcopy for {check_dt.strftime(DATE_FORMAT)}.")
-        if not latest_bse:
+                nse_snapshots.append((nmap, check_dt))
+                print(f"Loaded NSE Bhavcopy #{len(nse_snapshots)} for {check_dt.strftime(DATE_FORMAT)}.")
+        if len(bse_snapshots) < 2:
             bmap = download_bse_bhavcopy_for_date(check_dt)
             if bmap:
-                latest_bse = bmap
-                print(f"Loaded latest BSE Bhavcopy for {check_dt.strftime(DATE_FORMAT)}.")
-        if latest_nse and latest_bse:
+                bse_snapshots.append((bmap, check_dt))
+                print(f"Loaded BSE Bhavcopy #{len(bse_snapshots)} for {check_dt.strftime(DATE_FORMAT)}.")
+        if len(nse_snapshots) >= 2 and len(bse_snapshots) >= 2:
             break
-    return latest_nse, latest_bse
+
+    latest_nse = nse_snapshots[0][0] if len(nse_snapshots) >= 1 else {}
+    prev_nse = nse_snapshots[1][0] if len(nse_snapshots) >= 2 else {}
+    latest_bse = bse_snapshots[0][0] if len(bse_snapshots) >= 1 else {}
+    prev_bse = bse_snapshots[1][0] if len(bse_snapshots) >= 2 else {}
+    return latest_nse, prev_nse, latest_bse, prev_bse
 
 
-def fetch_nse_quote_cmp(session, symbol):
+def fetch_nse_quote_prices(session, symbol):
+    """Returns (cmp, prev_close) from NSE quote API if available."""
     if not symbol:
-        return None
+        return None, None
     try:
         url = f"https://www.nseindia.com/api/quote-equity?symbol={requests.utils.quote(symbol)}"
         r = session.get(url, timeout=10)
@@ -327,11 +350,13 @@ def fetch_nse_quote_cmp(session, symbol):
             data = r.json()
             price_info = data.get("priceInfo", {})
             last_price = price_info.get("lastPrice") or price_info.get("close")
-            if last_price is not None:
-                return round(float(last_price), 2)
+            prev_close = price_info.get("previousClose")
+            cmp_val = round(float(last_price), 2) if last_price is not None else None
+            prev_val = round(float(prev_close), 2) if prev_close is not None else None
+            return cmp_val, prev_val
     except Exception:
         pass
-    return None
+    return None, None
 
 
 def compute_anchor_lockin_dates(allotment_dt, listing_dt):
@@ -342,15 +367,15 @@ def compute_anchor_lockin_dates(allotment_dt, listing_dt):
     return lockin_50.strftime(DATE_FORMAT), lockin_100.strftime(DATE_FORMAT), days_to_50
 
 
-def calc_gain_pct(target_price, ipo_price):
-    if target_price == "" or target_price is None or ipo_price == "" or ipo_price is None:
+def calc_pct_change(current_val, base_val):
+    if current_val in ("", None) or base_val in ("", None):
         return ""
     try:
-        t = float(target_price)
-        p = float(ipo_price)
-        if p == 0:
+        c = float(current_val)
+        b = float(base_val)
+        if b == 0:
             return ""
-        return round(((t - p) / p) * 100, 2)
+        return round(((c - b) / b) * 100, 2)
     except Exception:
         return ""
 
@@ -371,7 +396,7 @@ def export_to_google_sheets(df):
     try:
         worksheet = spreadsheet.worksheet(WORKSHEET_TAB_NAME)
     except gspread.WorksheetNotFound:
-        worksheet = spreadsheet.add_worksheet(title=WORKSHEET_TAB_NAME, rows="500", cols="15")
+        worksheet = spreadsheet.add_worksheet(title=WORKSHEET_TAB_NAME, rows="500", cols="18")
 
     clean_df = df.fillna("")
     rows_to_write = [clean_df.columns.tolist()] + clean_df.values.tolist()
@@ -387,7 +412,7 @@ def main():
 
     nse_listing_cache = {}
     bse_listing_cache = {}
-    latest_nse, latest_bse = get_latest_bhavcopy_maps()
+    latest_nse, prev_nse, latest_bse, prev_bse = get_two_latest_bhavcopy_maps()
 
     output_rows = []
     for _, row in df_ipos.iterrows():
@@ -418,42 +443,57 @@ def main():
 
         open_p = ""
         close_p = ""
-        cmp = ""
+        today_close = ""
+        yesterday_close = ""
         exchange_tag = "Not Found"
 
         listing_prices = nse_listing_cache[iso_date_key].get(nse_symbol) if nse_symbol else None
         if listing_prices:
-            open_p, close_p = listing_prices[0], listing_prices[1]
+            open_p, close_p = listing_prices["open"], listing_prices["close"]
             exchange_tag = f"NSE:{nse_symbol}"
 
-        live_cmp = fetch_nse_quote_cmp(session, nse_symbol)
-        if live_cmp is not None:
-            cmp = live_cmp
+        live_cmp, live_prev_close = fetch_nse_quote_prices(session, nse_symbol)
+        if nse_symbol and nse_symbol in latest_nse:
+            today_close = latest_nse[nse_symbol]["close"]
             exchange_tag = f"NSE:{nse_symbol}"
-        elif nse_symbol and nse_symbol in latest_nse:
-            cmp = latest_nse[nse_symbol][1]
+        elif live_cmp is not None:
+            today_close = live_cmp
             exchange_tag = f"NSE:{nse_symbol}"
 
-        if open_p == "" or close_p == "" or cmp == "":
+        if nse_symbol and nse_symbol in prev_nse:
+            yesterday_close = prev_nse[nse_symbol]["close"]
+        elif nse_symbol and nse_symbol in latest_nse and latest_nse[nse_symbol].get("prev_close") is not None:
+            yesterday_close = latest_nse[nse_symbol]["prev_close"]
+        elif live_prev_close is not None:
+            yesterday_close = live_prev_close
+
+        if open_p == "" or close_p == "" or today_close == "" or yesterday_close == "":
             bse_list_match = match_bse_entry(official_name, bse_listing_cache[iso_date_key]) or match_bse_entry(company, bse_listing_cache[iso_date_key])
             bse_latest_match = match_bse_entry(official_name, latest_bse) or match_bse_entry(company, latest_bse)
+            bse_prev_match = match_bse_entry(official_name, prev_bse) or match_bse_entry(company, prev_bse)
 
             if open_p == "" and bse_list_match:
                 open_p = bse_list_match["open"]
             if close_p == "" and bse_list_match:
                 close_p = bse_list_match["close"]
-            if cmp == "" and bse_latest_match:
-                cmp = bse_latest_match["close"]
+            if today_close == "" and bse_latest_match:
+                today_close = bse_latest_match["close"]
+            if yesterday_close == "":
+                if bse_prev_match:
+                    yesterday_close = bse_prev_match["close"]
+                elif bse_latest_match and bse_latest_match.get("prev_close") is not None:
+                    yesterday_close = bse_latest_match["prev_close"]
 
-            if bse_list_match or bse_latest_match:
-                bse_code = (bse_latest_match or bse_list_match).get("code") or ""
+            if bse_list_match or bse_latest_match or bse_prev_match:
+                bse_code = (bse_latest_match or bse_prev_match or bse_list_match).get("code") or ""
                 exchange_tag = f"BSE:{bse_code}" if bse_code else "BSE"
             elif nse_symbol:
                 exchange_tag = f"NSE:{nse_symbol}"
 
         ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) else ""
-        listing_gain_pct = calc_gain_pct(close_p, ipo_val)
-        current_gain_pct = calc_gain_pct(cmp, ipo_val)
+        listing_gain_pct = calc_pct_change(close_p, ipo_val)
+        today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
+        current_gain_pct = calc_pct_change(today_close, ipo_val)
         anchor_50_end, anchor_100_end, days_to_50 = compute_anchor_lockin_dates(allotment_dt, listing_dt)
 
         output_rows.append({
@@ -464,7 +504,9 @@ def main():
             "IPO Listing Day Open Price": open_p,
             "IPO Listing Day Closure Price": close_p,
             "Listing Gain %": listing_gain_pct,
-            "Current Market Price": cmp,
+            "Today's Close": today_close,
+            "Yesterday's Close": yesterday_close,
+            "Today vs Yesterday %": today_vs_prev_pct,
             "Current Gain %": current_gain_pct,
             "Anchor Investor 50% Lock-in End Date": anchor_50_end,
             "Anchor Investor Remaining 50% Lock-in End Date": anchor_100_end,
