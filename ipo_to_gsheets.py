@@ -21,6 +21,8 @@ WORKSHEET_TAB_NAME = "Last_90_Days_IPOs"
 LOOKBACK_DAYS = 90
 DATE_FORMAT = "%d-%b-%Y"
 
+STOP_WORDS = {"the", "and", "of", "for", "co", "company", "corp", "corporation", "industries", "industry", "solutions", "services", "enterprises", "holdings", "ventures", "group"}
+
 NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -49,8 +51,13 @@ def create_nse_session():
 def normalize_company_name(name):
     name = str(name).lower()
     name = re.sub(r"\b(ipo|limited|ltd|india|private|pvt)\b", "", name)
-    name = re.sub(r"[^a-z0-9\s]", "", name)
+    name = re.sub(r"[^a-z0-9\s]", " ", name)
     return re.sub(r"\s+", " ", name).strip()
+
+
+def significant_tokens(name):
+    norm = normalize_company_name(name)
+    return {w for w in norm.split() if len(w) >= 3 and w not in STOP_WORDS}
 
 
 def get_combined_nse_symbol_map():
@@ -60,6 +67,7 @@ def get_combined_nse_symbol_map():
     ]
     exact_symbols = {}
     name_to_symbol = {}
+    token_entries = []
 
     for segment, url in urls:
         try:
@@ -81,10 +89,29 @@ def get_combined_nse_symbol_map():
                     clean_key = normalize_company_name(raw_name)
                     if clean_key:
                         name_to_symbol[clean_key] = symbol
+                        token_entries.append((significant_tokens(raw_name), symbol))
         except Exception as e:
             print(f"Warning loading {segment} list: {e}")
 
-    return exact_symbols, name_to_symbol
+    return exact_symbols, name_to_symbol, token_entries
+
+
+def match_nse_symbol_by_tokens(company_name, token_entries):
+    q_tokens = significant_tokens(company_name)
+    if not q_tokens:
+        return None
+    best_sym = None
+    best_score = 0
+    for entry_tokens, sym in token_entries:
+        if not entry_tokens:
+            continue
+        overlap = len(q_tokens & entry_tokens)
+        if overlap > 0 and (overlap == len(q_tokens) or overlap >= 2):
+            score = overlap / max(len(q_tokens), len(entry_tokens))
+            if score > best_score:
+                best_score = score
+                best_sym = sym
+    return best_sym
 
 
 def fetch_from_nse_api(session, days=90):
@@ -189,9 +216,6 @@ def download_nse_bhavcopy_for_date(dt):
 
 
 def download_bse_bhavcopy_for_date(dt):
-    """
-    Downloads BSE daily equity Bhavcopy and maps normalized security name -> (Open, Close, BSE Code/Name).
-    """
     ddmmyy = dt.strftime("%d%m%y")
     ddmmyyyy = dt.strftime("%d%m%Y")
     candidate_urls = [
@@ -229,6 +253,7 @@ def download_bse_bhavcopy_for_date(dt):
                     "close": round(float(cls), 2),
                     "code": code_val,
                     "name": raw_name,
+                    "tokens": significant_tokens(raw_name),
                 }
                 if norm_name:
                     bse_map[norm_name] = entry
@@ -249,12 +274,25 @@ def match_bse_entry(company_name, bse_map):
         return None
     if q in bse_map:
         return bse_map[q]
+
+    q_tokens = significant_tokens(company_name)
+    best_entry = None
+    best_score = 0
+
     for key, val in bse_map.items():
         if key.startswith("CODE:"):
             continue
         if len(q) >= 6 and (q in key or key in q):
             return val
-    return None
+        entry_tokens = val.get("tokens") or set()
+        if q_tokens and entry_tokens:
+            overlap = len(q_tokens & entry_tokens)
+            if overlap > 0 and (overlap == len(q_tokens) or overlap >= 2):
+                score = overlap / max(len(q_tokens), len(entry_tokens))
+                if score > best_score:
+                    best_score = score
+                    best_entry = val
+    return best_entry
 
 
 def get_latest_bhavcopy_maps():
@@ -344,7 +382,7 @@ def export_to_google_sheets(df):
 
 def main():
     session = create_nse_session()
-    exact_symbols, name_to_symbol = get_combined_nse_symbol_map()
+    exact_symbols, name_to_symbol, token_entries = get_combined_nse_symbol_map()
     df_ipos = fetch_from_nse_api(session, days=LOOKBACK_DAYS)
 
     nse_listing_cache = {}
@@ -366,7 +404,7 @@ def main():
             nse_symbol = company.upper()
         else:
             clean_q = normalize_company_name(company)
-            nse_symbol = name_to_symbol.get(clean_q)
+            nse_symbol = name_to_symbol.get(clean_q) or match_nse_symbol_by_tokens(company, token_entries)
 
         official_name = exact_symbols[nse_symbol]["name"] if nse_symbol in exact_symbols else company
 
@@ -383,7 +421,6 @@ def main():
         cmp = ""
         exchange_tag = "Not Found"
 
-        # 1. Try NSE first
         listing_prices = nse_listing_cache[iso_date_key].get(nse_symbol) if nse_symbol else None
         if listing_prices:
             open_p, close_p = listing_prices[0], listing_prices[1]
@@ -397,7 +434,6 @@ def main():
             cmp = latest_nse[nse_symbol][1]
             exchange_tag = f"NSE:{nse_symbol}"
 
-        # 2. Fallback to BSE Bhavcopy if NSE prices weren't found
         if open_p == "" or close_p == "" or cmp == "":
             bse_list_match = match_bse_entry(official_name, bse_listing_cache[iso_date_key]) or match_bse_entry(company, bse_listing_cache[iso_date_key])
             bse_latest_match = match_bse_entry(official_name, latest_bse) or match_bse_entry(company, latest_bse)
