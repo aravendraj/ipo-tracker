@@ -40,6 +40,9 @@ NSE_HEADERS = {
 BSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://www.bseindia.com",
     "Referer": "https://www.bseindia.com/",
 }
 
@@ -49,6 +52,16 @@ def create_nse_session():
     session.headers.update(NSE_HEADERS)
     try:
         session.get("https://www.nseindia.com/", timeout=15)
+    except Exception:
+        pass
+    return session
+
+
+def create_bse_session():
+    session = requests.Session()
+    session.headers.update(BSE_HEADERS)
+    try:
+        session.get("https://www.bseindia.com/", timeout=15)
     except Exception:
         pass
     return session
@@ -102,15 +115,18 @@ def get_combined_nse_symbol_map():
     return exact_symbols, name_to_symbol, token_entries
 
 
-def get_bse_scrip_map():
+def get_bse_scrip_map(bse_session):
     urls = [
         "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=&Scripcode=&industry=&segment=Equity&status=Active",
-        "https://m.bseindia.com/StockReach/GetScripData.aspx",
+        "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=M&Scripcode=&industry=&segment=Equity&status=Active",
+        "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=MT&Scripcode=&industry=&segment=Equity&status=Active",
     ]
     scrip_records = []
+    seen_codes = set()
+
     for url in urls:
         try:
-            resp = requests.get(url, headers=BSE_HEADERS, timeout=15)
+            resp = bse_session.get(url, timeout=15)
             if resp.status_code != 200 or not resp.text.strip():
                 continue
             data = resp.json()
@@ -133,8 +149,10 @@ def get_bse_scrip_map():
                     or ""
                 ).strip()
                 group = str(item.get("GROUP") or item.get("Group") or "").strip().upper()
-                segment = "SME" if group in {"M", "MT", "MS"} else "Mainboard"
-                if code or name:
+                segment = "SME" if group in {"M", "MT", "MS", "ST"} else "Mainboard"
+                if (code or name) and code not in seen_codes:
+                    if code:
+                        seen_codes.add(code)
                     scrip_records.append({
                         "code": code,
                         "name": name,
@@ -142,11 +160,11 @@ def get_bse_scrip_map():
                         "norm": normalize_company_name(name),
                         "tokens": significant_tokens(name),
                     })
-            if scrip_records:
-                print(f"Loaded {len(scrip_records)} BSE scrip master entries.")
-                return scrip_records
         except Exception:
             continue
+
+    if scrip_records:
+        print(f"Loaded {len(scrip_records)} BSE scrip master entries.")
     return scrip_records
 
 
@@ -221,11 +239,12 @@ def fetch_from_nse_api(session, start_dt):
                 company = str(
                     item.get("companyName")
                     or item.get("comName")
-                    or raw_symbol
                     or ""
                 ).strip()
                 if not company:
                     continue
+                if re.fullmatch(r"[A-Z0-9]{6,10}", company) and not raw_symbol:
+                    raw_symbol = company
 
                 listing_raw = (
                     item.get("listingDate")
@@ -412,17 +431,18 @@ def download_nse_bhavcopy_for_date(dt):
         return None
 
 
-def download_bse_bhavcopy_for_date(dt):
+def download_bse_bhavcopy_for_date(bse_session, dt):
     ddmmyy = dt.strftime("%d%m%y")
     ddmmyyyy = dt.strftime("%d%m%Y")
+    yyyymmdd = dt.strftime("%Y%m%d")
     candidate_urls = [
+        f"https://www.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{yyyymmdd}_F_0000.CSV",
         f"https://www.bseindia.com/download/BhavCopy/Equity/EQ_ISINCODE_{ddmmyy}.csv",
-        f"https://www.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{dt.strftime('%Y%m%d')}_F_0000.CSV",
         f"https://www.bseindia.com/download/BhavCopy/Equity/BSE_EQ_BHAVCOPY_{ddmmyyyy}.csv",
     ]
     for url in candidate_urls:
         try:
-            resp = requests.get(url, headers=BSE_HEADERS, timeout=15)
+            resp = bse_session.get(url, timeout=15)
             if resp.status_code != 200 or len(resp.text) < 200:
                 continue
             df = pd.read_csv(StringIO(resp.text))
@@ -504,7 +524,7 @@ def match_bse_entry(company_name, bse_map, bse_code_hint=None):
     return best_entry
 
 
-def get_two_latest_bhavcopy_maps():
+def get_two_latest_bhavcopy_maps(bse_session):
     nse_snapshots = []
     bse_snapshots = []
 
@@ -518,7 +538,7 @@ def get_two_latest_bhavcopy_maps():
                 nse_snapshots.append((nmap, check_dt))
                 print(f"Loaded NSE Bhavcopy #{len(nse_snapshots)} for {check_dt.strftime(DATE_FORMAT)}.")
         if len(bse_snapshots) < 2:
-            bmap = download_bse_bhavcopy_for_date(check_dt)
+            bmap = download_bse_bhavcopy_for_date(bse_session, check_dt)
             if bmap:
                 bse_snapshots.append((bmap, check_dt))
                 print(f"Loaded BSE Bhavcopy #{len(bse_snapshots)} for {check_dt.strftime(DATE_FORMAT)}.")
@@ -595,10 +615,12 @@ def check_valid_record(rec):
         return False, "Missing or raw symbol Company Name"
     if not rec.get("Listing Date"):
         return False, "Missing Listing Date"
-    if rec.get("IPO Price") in ("", None):
-        return False, "Missing IPO Price"
-    if rec.get("Today's Close") in ("", None) and rec.get("IPO Listing Day Closure Price") in ("", None):
-        return False, "Missing both Today's Close and Listing Close"
+    has_any_price = any(
+        rec.get(k) not in ("", None)
+        for k in ["Today's Close", "IPO Listing Day Closure Price", "IPO Price"]
+    )
+    if not has_any_price:
+        return False, "Missing all price fields"
     return True, "OK"
 
 
@@ -636,13 +658,14 @@ def export_split_sheets(df_mainboard, df_sme):
 def main():
     start_dt = pd.to_datetime(START_DATE_STR)
     session = create_nse_session()
+    bse_session = create_bse_session()
     exact_symbols, name_to_symbol, token_entries = get_combined_nse_symbol_map()
-    bse_master = get_bse_scrip_map()
+    bse_master = get_bse_scrip_map(bse_session)
     df_ipos = fetch_all_recent_ipos(session, start_dt)
 
     nse_listing_cache = {}
     bse_listing_cache = {}
-    latest_nse, prev_nse, latest_bse, prev_bse = get_two_latest_bhavcopy_maps()
+    latest_nse, prev_nse, latest_bse, prev_bse = get_two_latest_bhavcopy_maps(bse_session)
 
     mainboard_rows = []
     sme_rows = []
@@ -676,7 +699,7 @@ def main():
             nse_listing_cache[iso_date_key] = download_nse_bhavcopy_for_date(listing_dt) or {}
             time.sleep(0.2)
         if iso_date_key not in bse_listing_cache:
-            bse_listing_cache[iso_date_key] = download_bse_bhavcopy_for_date(listing_dt) or {}
+            bse_listing_cache[iso_date_key] = download_bse_bhavcopy_for_date(bse_session, listing_dt) or {}
             time.sleep(0.2)
 
         open_p = ""
@@ -747,12 +770,15 @@ def main():
         if today_close == "" and close_p != "":
             today_close = close_p
 
+        # Segment priority: NSE exact list -> Chittorgarh SME page -> BSE group/master -> Mainboard
         if nse_symbol and nse_symbol in exact_symbols:
             final_segment = exact_symbols[nse_symbol]["segment"]
-        elif seg_hint in {"Mainboard", "SME"}:
-            final_segment = seg_hint
-        elif bse_group_found in {"M", "MT", "MS"} or bse_seg_hint == "SME":
+        elif seg_hint == "SME":
             final_segment = "SME"
+        elif bse_group_found in {"M", "MT", "MS", "ST"} or bse_seg_hint == "SME":
+            final_segment = "SME"
+        elif seg_hint == "Mainboard":
+            final_segment = "Mainboard"
         else:
             final_segment = "Mainboard"
 
