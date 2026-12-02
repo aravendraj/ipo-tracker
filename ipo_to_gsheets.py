@@ -308,10 +308,6 @@ def match_bse_entry(company_name, bse_map):
 
 
 def get_two_latest_bhavcopy_maps():
-    """
-    Returns ((latest_nse, latest_nse_dt), (prev_nse, prev_nse_dt), (latest_bse, latest_bse_dt), (prev_bse, prev_bse_dt))
-    across the most recent trading days.
-    """
     nse_snapshots = []
     bse_snapshots = []
 
@@ -340,7 +336,6 @@ def get_two_latest_bhavcopy_maps():
 
 
 def fetch_nse_quote_prices(session, symbol):
-    """Returns (cmp, prev_close) from NSE quote API if available."""
     if not symbol:
         return None, None
     try:
@@ -359,12 +354,28 @@ def fetch_nse_quote_prices(session, symbol):
     return None, None
 
 
+def get_anchor_base_date(allotment_dt, listing_dt):
+    if pd.notna(allotment_dt):
+        return pd.Timestamp(allotment_dt).normalize()
+    return pd.Timestamp(listing_dt).normalize() - timedelta(days=1)
+
+
+def calc_anchor_unlock_date(base_dt, lockin_days):
+    """Calculates the exact date when an anchor lock-in tranche unlocks."""
+    return base_dt + timedelta(days=int(lockin_days))
+
+
 def compute_anchor_lockin_dates(allotment_dt, listing_dt):
-    base_dt = allotment_dt if pd.notna(allotment_dt) else (listing_dt - timedelta(days=1))
-    lockin_50 = base_dt + timedelta(days=30)
-    lockin_100 = base_dt + timedelta(days=90)
-    days_to_50 = max((lockin_50.date() - datetime.now().date()).days, 0)
-    return lockin_50.strftime(DATE_FORMAT), lockin_100.strftime(DATE_FORMAT), days_to_50
+    base_dt = get_anchor_base_date(allotment_dt, listing_dt)
+    lockin_50_dt = calc_anchor_unlock_date(base_dt, 30)       # First 50% (30 days)
+    lockin_rem_50_dt = calc_anchor_unlock_date(base_dt, 90)   # Remaining 50% (90 days)
+    window_90_end_dt = pd.Timestamp(listing_dt).normalize() + timedelta(days=90)
+
+    return (
+        lockin_50_dt.strftime(DATE_FORMAT),
+        lockin_rem_50_dt.strftime(DATE_FORMAT),
+        window_90_end_dt.strftime(DATE_FORMAT),
+    )
 
 
 def calc_pct_change(current_val, base_val):
@@ -396,7 +407,7 @@ def export_to_google_sheets(df):
     try:
         worksheet = spreadsheet.worksheet(WORKSHEET_TAB_NAME)
     except gspread.WorksheetNotFound:
-        worksheet = spreadsheet.add_worksheet(title=WORKSHEET_TAB_NAME, rows="500", cols="18")
+        worksheet = spreadsheet.add_worksheet(title=WORKSHEET_TAB_NAME, rows="500", cols="20")
 
     clean_df = df.fillna("")
     rows_to_write = [clean_df.columns.tolist()] + clean_df.values.tolist()
@@ -494,7 +505,7 @@ def main():
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
-        anchor_50_end, anchor_100_end, days_to_50 = compute_anchor_lockin_dates(allotment_dt, listing_dt)
+        anchor_50_end, anchor_rem_50_end, window_90_end = compute_anchor_lockin_dates(allotment_dt, listing_dt)
 
         output_rows.append({
             "Company Name": official_name,
@@ -508,9 +519,9 @@ def main():
             "Yesterday's Close": yesterday_close,
             "Today vs Yesterday %": today_vs_prev_pct,
             "Current Gain %": current_gain_pct,
-            "Anchor Investor 50% Lock-in End Date": anchor_50_end,
-            "Anchor Investor Remaining 50% Lock-in End Date": anchor_100_end,
-            "Days to 50%": days_to_50,
+            "Anchor 50% Lock-in End Date": anchor_50_end,
+            "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
+            "90-Day Window End Date": window_90_end,
         })
         time.sleep(0.15)
 
