@@ -366,7 +366,6 @@ def fetch_all_recent_ipos(session, start_dt):
     combined["_norm_key"] = combined["Company Name"].apply(normalize_company_name)
     combined["_date_key"] = pd.to_datetime(combined["Listing Date"]).dt.strftime("%Y-%m-%d")
 
-    # Merge Segment Hint across duplicate entries before deduplicating
     seg_map = (
         combined[combined["Segment Hint"].isin(["Mainboard", "SME"])]
         .groupby(["_norm_key", "_date_key"])["Segment Hint"]
@@ -646,3 +645,171 @@ def main():
         if raw_sym in exact_symbols:
             nse_symbol = raw_sym
         elif company.upper() in exact_symbols:
+            nse_symbol = company.upper()
+        else:
+            clean_q = normalize_company_name(company)
+            nse_symbol = name_to_symbol.get(clean_q) or match_nse_symbol_by_tokens(company, token_entries)
+
+        official_name = exact_symbols[nse_symbol]["name"] if nse_symbol in exact_symbols else company
+        bse_code_hint, bse_seg_hint = resolve_bse_info_from_master(official_name, bse_master)
+        if not bse_code_hint:
+            bse_code_hint, bse_seg_hint = resolve_bse_info_from_master(company, bse_master)
+
+        iso_date_key = listing_dt.strftime("%Y-%m-%d")
+        if iso_date_key not in nse_listing_cache:
+            nse_listing_cache[iso_date_key] = download_nse_bhavcopy_for_date(listing_dt) or {}
+            time.sleep(0.2)
+        if iso_date_key not in bse_listing_cache:
+            bse_listing_cache[iso_date_key] = download_bse_bhavcopy_for_date(listing_dt) or {}
+            time.sleep(0.2)
+
+        open_p = ""
+        close_p = ""
+        today_close = ""
+        yesterday_close = ""
+        exchange_tag = "Not Found"
+        bse_group_found = ""
+
+        listing_prices = nse_listing_cache[iso_date_key].get(nse_symbol) if nse_symbol else None
+        if listing_prices:
+            open_p, close_p = listing_prices["open"], listing_prices["close"]
+            exchange_tag = f"NSE:{nse_symbol}"
+
+        live_cmp, live_prev_close = fetch_nse_quote_prices(session, nse_symbol)
+        if nse_symbol and nse_symbol in latest_nse:
+            today_close = latest_nse[nse_symbol]["close"]
+            exchange_tag = f"NSE:{nse_symbol}"
+        elif live_cmp is not None:
+            today_close = live_cmp
+            exchange_tag = f"NSE:{nse_symbol}"
+
+        if nse_symbol and nse_symbol in prev_nse:
+            yesterday_close = prev_nse[nse_symbol]["close"]
+        elif nse_symbol and nse_symbol in latest_nse and latest_nse[nse_symbol].get("prev_close") is not None:
+            yesterday_close = latest_nse[nse_symbol]["prev_close"]
+        elif live_prev_close is not None:
+            yesterday_close = live_prev_close
+
+        if open_p == "" or close_p == "" or today_close == "" or yesterday_close == "":
+            bse_list_match = (
+                match_bse_entry(official_name, bse_listing_cache[iso_date_key], bse_code_hint)
+                or match_bse_entry(company, bse_listing_cache[iso_date_key], bse_code_hint)
+            )
+            bse_latest_match = (
+                match_bse_entry(official_name, latest_bse, bse_code_hint)
+                or match_bse_entry(company, latest_bse, bse_code_hint)
+            )
+            bse_prev_match = (
+                match_bse_entry(official_name, prev_bse, bse_code_hint)
+                or match_bse_entry(company, prev_bse, bse_code_hint)
+            )
+
+            best_bse = bse_latest_match or bse_prev_match or bse_list_match
+            if best_bse:
+                bse_group_found = best_bse.get("group", "")
+
+            if open_p == "" and bse_list_match:
+                open_p = bse_list_match["open"]
+            if close_p == "" and bse_list_match:
+                close_p = bse_list_match["close"]
+            if today_close == "" and bse_latest_match:
+                today_close = bse_latest_match["close"]
+            if yesterday_close == "":
+                if bse_prev_match:
+                    yesterday_close = bse_prev_match["close"]
+                elif bse_latest_match and bse_latest_match.get("prev_close") is not None:
+                    yesterday_close = bse_latest_match["prev_close"]
+
+            if best_bse:
+                bse_code = best_bse.get("code") or bse_code_hint or ""
+                exchange_tag = f"BSE:{bse_code}" if bse_code else "BSE"
+            elif nse_symbol:
+                exchange_tag = f"NSE:{nse_symbol}"
+            elif bse_code_hint:
+                exchange_tag = f"BSE:{bse_code_hint}"
+
+        if nse_symbol and nse_symbol in exact_symbols:
+            final_segment = exact_symbols[nse_symbol]["segment"]
+        elif seg_hint in {"Mainboard", "SME"}:
+            final_segment = seg_hint
+        elif bse_group_found in {"M", "MT", "MS"} or bse_seg_hint == "SME":
+            final_segment = "SME"
+        else:
+            final_segment = "Mainboard"
+
+        if exchange_tag == "Not Found" or today_close == "":
+            unmatched_logs.append(
+                f"[{final_segment}] {official_name} (Listed: {listing_dt.strftime(DATE_FORMAT)}, Tag: {exchange_tag}, Close: {today_close or 'N/A'})"
+            )
+
+        ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) else ""
+        listing_gain_pct = calc_pct_change(close_p, ipo_val)
+        today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
+        current_gain_pct = calc_pct_change(today_close, ipo_val)
+        anchor_50_end, anchor_rem_50_end, window_90_end = compute_anchor_lockin_dates(allotment_dt, listing_dt)
+
+        record = {
+            "_sort_dt": listing_dt,
+            "Company Name": official_name,
+            "Exchange / Symbol": exchange_tag,
+            "IPO Price": ipo_val,
+            "Listing Date": listing_dt.strftime(DATE_FORMAT),
+            "IPO Listing Day Open Price": open_p,
+            "IPO Listing Day Closure Price": close_p,
+            "Listing Gain %": listing_gain_pct,
+            "Today's Close": today_close,
+            "Yesterday's Close": yesterday_close,
+            "Today vs Yesterday %": today_vs_prev_pct,
+            "Current Gain %": current_gain_pct,
+            "Anchor 50% Lock-in End Date": anchor_50_end,
+            "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
+            "90-Day Window End Date": window_90_end,
+        }
+
+        if final_segment == "SME":
+            sme_rows.append(record)
+        else:
+            mainboard_rows.append(record)
+
+        time.sleep(0.15)
+
+    columns = [
+        "Company Name",
+        "Exchange / Symbol",
+        "IPO Price",
+        "Listing Date",
+        "IPO Listing Day Open Price",
+        "IPO Listing Day Closure Price",
+        "Listing Gain %",
+        "Today's Close",
+        "Yesterday's Close",
+        "Today vs Yesterday %",
+        "Current Gain %",
+        "Anchor 50% Lock-in End Date",
+        "Anchor Remaining 50% Lock-in End Date",
+        "90-Day Window End Date",
+    ]
+
+    df_main = pd.DataFrame(mainboard_rows)
+    if not df_main.empty:
+        df_main = df_main.sort_values(by=["_sort_dt", "Company Name"], ascending=[True, True])[columns]
+    else:
+        df_main = pd.DataFrame(columns=columns)
+
+    df_sme = pd.DataFrame(sme_rows)
+    if not df_sme.empty:
+        df_sme = df_sme.sort_values(by=["_sort_dt", "Company Name"], ascending=[True, True])[columns]
+    else:
+        df_sme = pd.DataFrame(columns=columns)
+
+    print(f"Prepared {len(df_main)} Mainboard IPOs and {len(df_sme)} SME IPOs starting from {START_DATE_STR}.")
+    if unmatched_logs:
+        print("Unmatched or partial price rows:")
+        for item in unmatched_logs:
+            print(f"  - {item}")
+
+    export_split_sheets(df_main, df_sme)
+
+
+if __name__ == "__main__":
+    main()
