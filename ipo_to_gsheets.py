@@ -30,19 +30,27 @@ STOP_WORDS = {
 
 NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                  "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/",
+    "Referer": "https://www.nseindia.com/market-data/all-upcoming-issues",
 }
 
 BSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                  "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "Origin": "https://www.bseindia.com",
     "Referer": "https://www.bseindia.com/",
+}
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Connection": "keep-alive",
 }
 
 
@@ -51,6 +59,8 @@ def create_nse_session():
     session.headers.update(NSE_HEADERS)
     try:
         session.get("https://www.nseindia.com/", timeout=15)
+        time.sleep(0.5)
+        session.get("https://www.nseindia.com/market-data/all-upcoming-issues", timeout=15)
     except Exception:
         pass
     return session
@@ -95,7 +105,6 @@ def parse_flexible_date(val):
     s = str(val).strip()
     if not s:
         return pd.NaT
-    # Clean occasional double-hyphen typos like "31Aug--2026"
     s_clean = re.sub(r"-{2,}", "-", s)
     s_clean = re.sub(r"(\d{1,2})([A-Za-z]{3})-(\d{4})", r"\1-\2-\3", s_clean)
     for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%b %d, %Y", "%d %b %Y"):
@@ -110,7 +119,7 @@ def load_nse_masters(start_dt, end_dt):
     mainboard_symbols = {}
     sme_symbols = set()
     sme_norm_names = set()
-    recent_nse_mainboard = []
+    recent_nse_equities = []
 
     try:
         r_sme = requests.get(
@@ -165,16 +174,16 @@ def load_nse_masters(start_dt, end_dt):
             }
 
             if pd.notna(list_dt) and (start_dt <= list_dt <= end_dt):
-                recent_nse_mainboard.append({
+                recent_nse_equities.append({
                     "Symbol": sym,
                     "Company Name": cname,
                     "Listing Date": list_dt,
                 })
     except Exception as e:
-        print(f"Warning loading NSE Mainboard list: {e}")
+        print(f"Warning loading NSE Mainboard master: {e}")
 
-    print(f"NSE EQUITY_L.csv found {len(recent_nse_mainboard)} Mainboard listings in [{start_dt.strftime(DATE_FORMAT)} .. {end_dt.strftime(DATE_FORMAT)}].")
-    return mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard
+    print(f"NSE EQUITY_L.csv total Mainboard equities listed in window: {len(recent_nse_equities)}.")
+    return mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_equities
 
 
 def load_bse_scrip_master(bse_session):
@@ -217,13 +226,18 @@ def load_bse_scrip_master(bse_session):
     return bse_mainboard, bse_sme_names, bse_sme_codes
 
 
-def fetch_nse_ipo_metadata(session):
+def fetch_nse_ipo_issues(session, start_dt, end_dt):
+    """
+    Fetches actual Mainboard IPO issues from NSE's public IPO endpoints.
+    """
     endpoints = [
-        "https://www.nseindia.com/api/all-upcoming-issues?category=ipo",
         "https://www.nseindia.com/api/public-past-issues",
+        "https://www.nseindia.com/api/all-upcoming-issues?category=ipo",
     ]
+    ipo_records = []
     meta_by_symbol = {}
     meta_by_name = {}
+    seen = set()
 
     for url in endpoints:
         try:
@@ -235,60 +249,80 @@ def fetch_nse_ipo_metadata(session):
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                series = str(item.get("series") or item.get("segment") or "").strip().upper()
-                if "SM" in series or "DEBT" in series or "NCD" in series:
+
+                series = str(item.get("series") or item.get("segment") or item.get("issueCategory") or "").strip().upper()
+                if any(tag in series for tag in ("SM", "EM", "DEBT", "NCD", "BOND")):
                     continue
 
                 sym = str(item.get("symbol") or "").strip().upper()
-                cname = str(item.get("companyName") or item.get("comName") or "").strip()
-                if is_debt_or_invalid_name(cname):
+                cname = str(item.get("companyName") or item.get("comName") or item.get("issuerName") or "").strip()
+                if not cname or is_debt_or_invalid_name(cname):
                     continue
 
-                price_raw = str(item.get("issuePrice") or item.get("cutOffPrice") or item.get("priceBand") or "")
+                price_raw = str(
+                    item.get("issuePrice")
+                    or item.get("cutOffPrice")
+                    or item.get("priceBand")
+                    or item.get("issuePriceRange")
+                    or ""
+                )
                 nums = re.findall(r"\d+(?:\.\d+)?", price_raw.replace(",", ""))
                 issue_price = float(nums[-1]) if nums else None
 
                 allot_raw = item.get("allotmentDate") or item.get("basisOfAllotmentDate") or ""
                 allot_dt = parse_flexible_date(allot_raw)
 
-                list_raw = item.get("listingDate") or item.get("listDate") or ""
+                list_raw = (
+                    item.get("listingDate")
+                    or item.get("listDate")
+                    or item.get("issueListingDate")
+                    or ""
+                )
                 list_dt = parse_flexible_date(list_raw)
 
+                nk = normalize_company_name(cname)
                 info = {
+                    "symbol": sym,
+                    "company_name": cname,
+                    "norm_name": nk,
                     "issue_price": issue_price,
                     "allotment_dt": allot_dt,
                     "listing_dt": list_dt,
-                    "company_name": cname,
                 }
                 if sym:
                     meta_by_symbol[sym] = info
-                nk = normalize_company_name(cname)
                 if nk:
                     meta_by_name[nk] = info
-        except Exception:
-            continue
 
-    return meta_by_symbol, meta_by_name
+                if pd.notna(list_dt) and (start_dt <= list_dt <= end_dt):
+                    key = (nk, list_dt.strftime("%Y-%m-%d"))
+                    if key not in seen:
+                        seen.add(key)
+                        ipo_records.append(info)
+        except Exception as e:
+            print(f"NSE IPO endpoint warning ({url}): {e}")
+
+    print(f"NSE IPO APIs found {len(ipo_records)} Mainboard IPOs in window.")
+    return ipo_records, meta_by_symbol, meta_by_name
 
 
 def fetch_chittorgarh_mainboard_ipos(start_dt, end_dt):
     """
-    Scrapes Chittorgarh's Mainboard IPO listing & subscription tables strictly within [start_dt, end_dt].
+    Scrapes Chittorgarh's Mainboard IPO listing & subscription tables with browser headers.
     """
     urls = [
         "https://www.chittorgarh.com/report/ipo-listing-date-wise-in-india/81/",
         "https://www.chittorgarh.com/report/ipo-subscription-listing-details/98/mainboard/10/",
+        "https://www.chittorgarh.com/report/mainboard-ipo-list-in-india-bse-nse/83/",
     ]
     records = []
     seen = set()
+    sess = requests.Session()
+    sess.headers.update(BROWSER_HEADERS)
 
     for url in urls:
         try:
-            resp = requests.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                timeout=20,
-            )
+            resp = sess.get(url, timeout=25)
             if resp.status_code != 200:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -301,7 +335,7 @@ def fetch_chittorgarh_mainboard_ipos(start_dt, end_dt):
 
                 name_idx = next((i for i, h in enumerate(headers) if "company" in h or "issuer" in h or "ipo" in h), 0)
                 cat_idx = next((i for i, h in enumerate(headers) if "category" in h or "segment" in h), None)
-                list_idx = next((i for i, h in enumerate(headers) if "listing" in h or "list" in h), None)
+                list_idx = next((i for i, h in enumerate(headers) if "listing" in h or "listed" in h or "list" in h), None)
                 price_idx = next((i for i, h in enumerate(headers) if "issue" in h or "price" in h or "offer" in h), None)
 
                 for tr in table.find_all("tr")[1:]:
@@ -320,10 +354,10 @@ def fetch_chittorgarh_mainboard_ipos(start_dt, end_dt):
                     listing_dt = pd.NaT
                     if list_idx is not None and list_idx < len(cols):
                         listing_dt = parse_flexible_date(cols[list_idx])
-                    else:
+                    if pd.isna(listing_dt):
                         for c in cols:
                             dt_try = parse_flexible_date(c)
-                            if pd.notna(dt_try):
+                            if pd.notna(dt_try) and (start_dt <= dt_try <= end_dt):
                                 listing_dt = dt_try
                                 break
 
@@ -353,7 +387,7 @@ def fetch_chittorgarh_mainboard_ipos(start_dt, end_dt):
         except Exception as e:
             print(f"Chittorgarh Mainboard warning ({url}): {e}")
 
-    print(f"Chittorgarh Mainboard check found {len(records)} entries in [{start_dt.strftime(DATE_FORMAT)} .. {end_dt.strftime(DATE_FORMAT)}].")
+    print(f"Chittorgarh Mainboard check found {len(records)} entries in window.")
     return records
 
 
@@ -605,25 +639,70 @@ def main():
     nse_session = create_nse_session()
     bse_session = create_bse_session()
 
-    mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard = load_nse_masters(start_dt, end_dt)
+    mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_equities = load_nse_masters(start_dt, end_dt)
     bse_mainboard_list, bse_sme_names, bse_sme_codes = load_bse_scrip_master(bse_session)
-    meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
+    nse_ipo_records, meta_by_sym, meta_by_name = fetch_nse_ipo_issues(nse_session, start_dt, end_dt)
     chit_mainboard = fetch_chittorgarh_mainboard_ipos(start_dt, end_dt)
 
     chit_by_norm = {item["Norm Name"]: item for item in chit_mainboard}
 
+    # Build IPO-only candidate pool from NSE IPO issues + Chittorgarh Mainboard IPOs.
+    # If both external IPO sources return 0 records in a run, fall back to recent_nse_equities
+    # so the sheet is never left blank.
+    ipo_source_entries = []
+    for rec in nse_ipo_records:
+        ipo_source_entries.append({
+            "symbol": rec.get("symbol") or "",
+            "company_name": rec["company_name"],
+            "norm_name": rec["norm_name"],
+            "listing_dt": rec["listing_dt"],
+            "issue_price": rec.get("issue_price"),
+            "allotment_dt": rec.get("allotment_dt", pd.NaT),
+        })
+    for item in chit_mainboard:
+        ipo_source_entries.append({
+            "symbol": "",
+            "company_name": item["Company Name"],
+            "norm_name": item["Norm Name"],
+            "listing_dt": item["Listing Date"],
+            "issue_price": item.get("Issue Price"),
+            "allotment_dt": pd.NaT,
+        })
+
+    if not ipo_source_entries:
+        print("Warning: NSE IPO API and Chittorgarh both returned 0 entries; using NSE EQUITY_L fallback.")
+        for item in recent_nse_equities:
+            ipo_source_entries.append({
+                "symbol": item["Symbol"],
+                "company_name": item["Company Name"],
+                "norm_name": normalize_company_name(item["Company Name"]),
+                "listing_dt": item["Listing Date"],
+                "issue_price": None,
+                "allotment_dt": pd.NaT,
+            })
+
     candidates = {}
     seen_norm_dates = set()
 
-    for item in recent_nse_mainboard:
-        sym = item["Symbol"]
-        cname = item["Company Name"]
-        list_dt = pd.Timestamp(item["Listing Date"]).normalize()
-        nk = normalize_company_name(cname)
+    for entry in ipo_source_entries:
+        cname = entry["company_name"]
+        nk = entry["norm_name"]
+        list_dt = pd.Timestamp(entry["listing_dt"]).normalize()
+        sym = entry.get("symbol", "").strip().upper()
 
         if not (start_dt <= list_dt <= end_dt):
             continue
-        if sym in sme_symbols or nk in sme_norm_names or is_debt_or_invalid_name(cname):
+        if not nk or nk in sme_norm_names or nk in bse_sme_names or is_debt_or_invalid_name(cname):
+            continue
+
+        # Match to NSE Mainboard symbol if available
+        if not sym:
+            for m_sym, m_info in mainboard_symbols.items():
+                if m_info["norm"] == nk:
+                    sym = m_sym
+                    break
+
+        if sym in sme_symbols:
             continue
 
         nd_key = (nk, list_dt.strftime("%Y-%m-%d"))
@@ -631,56 +710,31 @@ def main():
             continue
         seen_norm_dates.add(nd_key)
 
-        candidates[f"NSE:{sym}"] = {
-            "nse_symbol": sym,
-            "company_name": cname,
-            "norm_name": nk,
-            "listing_dt": list_dt,
-        }
-
-    for item in chit_mainboard:
-        nk = item["Norm Name"]
-        list_dt = pd.Timestamp(item["Listing Date"]).normalize()
-        if not (start_dt <= list_dt <= end_dt):
-            continue
-        if not nk or nk in sme_norm_names or nk in bse_sme_names:
-            continue
-
-        nd_key = (nk, list_dt.strftime("%Y-%m-%d"))
-        if nd_key in seen_norm_dates:
-            continue
-
-        matched_sym = None
-        for sym, info in mainboard_symbols.items():
-            if info["norm"] == nk:
-                matched_sym = sym
-                break
-
-        if matched_sym:
-            key = f"NSE:{matched_sym}"
-            if key not in candidates:
-                seen_norm_dates.add(nd_key)
-                candidates[key] = {
-                    "nse_symbol": matched_sym,
-                    "company_name": mainboard_symbols[matched_sym]["name"],
-                    "norm_name": nk,
-                    "listing_dt": list_dt,
-                }
+        if sym:
+            key = f"NSE:{sym}"
+            candidates[key] = {
+                "nse_symbol": sym,
+                "company_name": mainboard_symbols[sym]["name"] if sym in mainboard_symbols else cname,
+                "norm_name": nk,
+                "listing_dt": list_dt,
+                "issue_price": entry.get("issue_price"),
+                "allotment_dt": entry.get("allotment_dt", pd.NaT),
+            }
         else:
-            bse_entry = resolve_bse_scrip(item["Company Name"], bse_mainboard_list)
+            bse_entry = resolve_bse_scrip(cname, bse_mainboard_list)
             bse_code = bse_entry["code"] if bse_entry else ""
             if bse_code in bse_sme_codes:
                 continue
-            dedup_key = f"BSE:{bse_code}" if bse_code else f"NAME:{nk}:{list_dt.strftime('%Y-%m-%d')}"
-            if dedup_key not in candidates:
-                seen_norm_dates.add(nd_key)
-                candidates[dedup_key] = {
-                    "nse_symbol": None,
-                    "bse_code_hint": bse_code,
-                    "company_name": bse_entry["name"] if bse_entry else item["Company Name"],
-                    "norm_name": nk,
-                    "listing_dt": list_dt,
-                }
+            key = f"BSE:{bse_code}" if bse_code else f"NAME:{nk}:{list_dt.strftime('%Y-%m-%d')}"
+            candidates[key] = {
+                "nse_symbol": None,
+                "bse_code_hint": bse_code,
+                "company_name": bse_entry["name"] if bse_entry else cname,
+                "norm_name": nk,
+                "listing_dt": list_dt,
+                "issue_price": entry.get("issue_price"),
+                "allotment_dt": entry.get("allotment_dt", pd.NaT),
+            }
 
     nse_listing_cache = {}
     bse_listing_cache = {}
@@ -707,16 +761,17 @@ def main():
             bse_entry = resolve_bse_scrip(cname, bse_mainboard_list)
             bse_code_hint = bse_entry["code"] if bse_entry else None
 
-        ipo_price = None
-        allotment_dt = pd.NaT
+        ipo_price = cand.get("issue_price")
+        allotment_dt = cand.get("allotment_dt", pd.NaT)
 
-        if nse_sym and nse_sym in meta_by_sym:
+        if ipo_price is None and nse_sym and nse_sym in meta_by_sym:
             ipo_price = meta_by_sym[nse_sym]["issue_price"]
+        if pd.isna(allotment_dt) and nse_sym and nse_sym in meta_by_sym:
             allotment_dt = meta_by_sym[nse_sym]["allotment_dt"]
         if ipo_price is None and nk in meta_by_name:
             ipo_price = meta_by_name[nk]["issue_price"]
-            if pd.isna(allotment_dt):
-                allotment_dt = meta_by_name[nk]["allotment_dt"]
+        if pd.isna(allotment_dt) and nk in meta_by_name:
+            allotment_dt = meta_by_name[nk]["allotment_dt"]
         if ipo_price is None and nk in chit_by_norm:
             ipo_price = chit_by_norm[nk]["Issue Price"]
 
