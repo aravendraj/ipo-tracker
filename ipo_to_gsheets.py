@@ -495,21 +495,28 @@ def calc_pct_change(current_val, base_val):
         return ""
 
 
-def apply_current_gain_color_coding(spreadsheet, worksheet, num_rows):
+def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
     """
-    Applies conditional formatting to Column K (index 10: 'Current Gain %'):
-    - Positive (> 0): soft green fill with dark green text
-    - Negative (< 0): soft red fill with dark red text
+    1. Clears stale conditional format rules & existing tables on the worksheet.
+    2. Applies green (> 0) / red (< 0) conditional formatting to:
+       - Column H (index 7): 'Listing Gain %'
+       - Column K (index 10): 'Current Gain %'
+    3. Converts A1:<last_col><last_row> into a native Google Sheets Table.
     """
     sheet_id = worksheet.id
-    end_row_index = max(num_rows + 1, 2)  # 0-based exclusive end row (row 1 is header -> index 1+)
+    end_row_index = max(num_rows + 1, 2)
 
-    # Fetch existing conditional format rules on this sheet so we can clear old ones cleanly
-    meta = spreadsheet.fetch_sheet_metadata()
+    meta = spreadsheet.fetch_sheet_metadata({"includeGridData": False})
     delete_requests = []
+
     for sh in meta.get("sheets", []):
         props = sh.get("properties", {})
         if props.get("sheetId") == sheet_id:
+            for tbl in sh.get("tables", []):
+                tbl_id = tbl.get("tableId")
+                if tbl_id:
+                    delete_requests.append({"deleteTable": {"tableId": tbl_id}})
+
             existing_rules = sh.get("conditionalFormats", [])
             for idx in range(len(existing_rules) - 1, -1, -1):
                 delete_requests.append({
@@ -520,60 +527,94 @@ def apply_current_gain_color_coding(spreadsheet, worksheet, num_rows):
                 })
             break
 
-    col_k_range = {
-        "sheetId": sheet_id,
-        "startRowIndex": 1,
-        "endRowIndex": end_row_index,
-        "startColumnIndex": 10,  # Column K
-        "endColumnIndex": 11,
+    pos_format = {
+        "backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.87},
+        "textFormat": {
+            "foregroundColor": {"red": 0.06, "green": 0.40, "blue": 0.14},
+            "bold": True,
+        },
+    }
+    neg_format = {
+        "backgroundColor": {"red": 0.99, "green": 0.86, "blue": 0.86},
+        "textFormat": {
+            "foregroundColor": {"red": 0.60, "green": 0.08, "blue": 0.08},
+            "bold": True,
+        },
     }
 
-    positive_rule = {
-        "addConditionalFormatRule": {
-            "rule": {
-                "ranges": [col_k_range],
-                "booleanRule": {
-                    "condition": {
-                        "type": "NUMBER_GREATER",
-                        "values": [{"userEnteredValue": "0"}],
-                    },
-                    "format": {
-                        "backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.87},
-                        "textFormat": {
-                            "foregroundColor": {"red": 0.06, "green": 0.40, "blue": 0.14},
-                            "bold": True,
+    gain_rules = []
+    rule_idx = 0
+    for col_idx in (7, 10):  # Column H (Listing Gain %) and Column K (Current Gain %)
+        col_range = {
+            "sheetId": sheet_id,
+            "startRowIndex": 1,
+            "endRowIndex": end_row_index,
+            "startColumnIndex": col_idx,
+            "endColumnIndex": col_idx + 1,
+        }
+        gain_rules.append({
+            "addConditionalFormatRule": {
+                "rule": {
+                    "ranges": [col_range],
+                    "booleanRule": {
+                        "condition": {
+                            "type": "NUMBER_GREATER",
+                            "values": [{"userEnteredValue": "0"}],
                         },
+                        "format": pos_format,
                     },
                 },
-            },
-            "index": 0,
+                "index": rule_idx,
+            }
+        })
+        rule_idx += 1
+        gain_rules.append({
+            "addConditionalFormatRule": {
+                "rule": {
+                    "ranges": [col_range],
+                    "booleanRule": {
+                        "condition": {
+                            "type": "NUMBER_LESS",
+                            "values": [{"userEnteredValue": "0"}],
+                        },
+                        "format": neg_format,
+                    },
+                },
+                "index": rule_idx,
+            }
+        })
+        rule_idx += 1
+
+    table_request = {
+        "addTable": {
+            "table": {
+                "name": "Mainboard_IPOs_Table",
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": end_row_index,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "rowsProperties": {
+                    "headerColorStyle": {
+                        "rgbColor": {"red": 0.11, "green": 0.27, "blue": 0.49}
+                    },
+                    "firstBandColorStyle": {
+                        "rgbColor": {"red": 1.0, "green": 1.0, "blue": 1.0}
+                    },
+                    "secondBandColorStyle": {
+                        "rgbColor": {"red": 0.96, "green": 0.98, "blue": 1.0}
+                    },
+                },
+            }
         }
     }
 
-    negative_rule = {
-        "addConditionalFormatRule": {
-            "rule": {
-                "ranges": [col_k_range],
-                "booleanRule": {
-                    "condition": {
-                        "type": "NUMBER_LESS",
-                        "values": [{"userEnteredValue": "0"}],
-                    },
-                    "format": {
-                        "backgroundColor": {"red": 0.99, "green": 0.86, "blue": 0.86},
-                        "textFormat": {
-                            "foregroundColor": {"red": 0.60, "green": 0.08, "blue": 0.08},
-                            "bold": True,
-                        },
-                    },
-                },
-            },
-            "index": 1,
-        }
-    }
-
-    body = {"requests": delete_requests + [positive_rule, negative_rule]}
-    spreadsheet.batch_update(body)
+    try:
+        spreadsheet.batch_update({"requests": delete_requests + gain_rules + [table_request]})
+    except Exception:
+        spreadsheet.batch_update({"requests": delete_requests + gain_rules})
 
 
 def write_df_to_tab(spreadsheet, tab_name, df):
@@ -587,7 +628,7 @@ def write_df_to_tab(spreadsheet, tab_name, df):
 
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows_to_write, value_input_option="RAW")
-    apply_current_gain_color_coding(spreadsheet, worksheet, len(clean_df))
+    apply_formatting_and_table(spreadsheet, worksheet, len(clean_df), len(clean_df.columns))
 
 
 def main():
