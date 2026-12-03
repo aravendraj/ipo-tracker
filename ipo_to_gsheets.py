@@ -25,7 +25,7 @@ DATE_FORMAT = "%d-%b-%Y"
 STOP_WORDS = {
     "the", "and", "of", "for", "co", "company", "corp", "corporation",
     "industries", "industry", "solutions", "services", "enterprises",
-    "holdings", "ventures", "group", "india", "limited", "ltd", "private", "pvt",
+    "holdings", "ventures", "group",
 }
 
 NSE_HEADERS = {
@@ -89,6 +89,20 @@ def is_debt_or_invalid_name(name):
     return False
 
 
+def parse_flexible_date(val):
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return pd.NaT
+    s = str(val).strip()
+    if not s:
+        return pd.NaT
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%b %d, %Y", "%d %b %Y"):
+        try:
+            return pd.Timestamp(datetime.strptime(s, fmt))
+        except Exception:
+            continue
+    return pd.to_datetime(s, errors="coerce")
+
+
 def load_nse_masters(start_dt):
     today = pd.Timestamp(datetime.now().date())
     mainboard_symbols = {}
@@ -126,13 +140,18 @@ def load_nse_masters(start_dt):
         df_eq = pd.read_csv(StringIO(r_eq.text))
         df_eq.columns = [c.strip() for c in df_eq.columns]
 
+        date_col = next(
+            (c for c in df_eq.columns if "DATE" in c.upper() and "LIST" in c.upper()),
+            "DATE OF LISTING",
+        )
+
         for _, row in df_eq.iterrows():
             sym = str(row.get("SYMBOL", "")).strip().upper()
             cname = str(row.get("NAME OF COMPANY", "")).strip()
             series = str(row.get("SERIES", "EQ")).strip().upper()
-            list_dt = pd.to_datetime(row.get("DATE OF LISTING", ""), errors="coerce")
+            list_dt = parse_flexible_date(row.get(date_col, ""))
 
-            if not sym or not cname or series not in {"EQ", "BE", "BZ"}:
+            if not sym or not cname or series in {"SM", "ST", "EM"}:
                 continue
 
             mainboard_symbols[sym] = {
@@ -230,10 +249,10 @@ def fetch_nse_ipo_metadata(session):
                 issue_price = float(nums[-1]) if nums else None
 
                 allot_raw = item.get("allotmentDate") or item.get("basisOfAllotmentDate") or ""
-                allot_dt = pd.to_datetime(allot_raw, errors="coerce")
+                allot_dt = parse_flexible_date(allot_raw)
 
                 list_raw = item.get("listingDate") or item.get("listDate") or ""
-                list_dt = pd.to_datetime(list_raw, errors="coerce")
+                list_dt = parse_flexible_date(list_raw)
 
                 info = {
                     "issue_price": issue_price,
@@ -298,10 +317,10 @@ def fetch_chittorgarh_mainboard_ipos(start_dt):
 
                     listing_dt = pd.NaT
                     if list_idx is not None and list_idx < len(cols):
-                        listing_dt = pd.to_datetime(cols[list_idx], errors="coerce")
+                        listing_dt = parse_flexible_date(cols[list_idx])
                     else:
                         for c in cols:
-                            dt_try = pd.to_datetime(c, errors="coerce")
+                            dt_try = parse_flexible_date(c)
                             if pd.notna(dt_try):
                                 listing_dt = dt_try
                                 break
@@ -739,8 +758,11 @@ def main():
                 if yesterday_close == "" and b_prev is not None:
                     yesterday_close = b_prev
 
-        if not exchange_tag or today_close == "":
-            skipped_logs.append(f"{cname} ({listing_dt.strftime(DATE_FORMAT)}) -> Tag={exchange_tag or 'None'}, Close={today_close or 'None'}")
+        if today_close == "" and close_p != "":
+            today_close = close_p
+
+        if not exchange_tag:
+            skipped_logs.append(f"{cname} ({listing_dt.strftime(DATE_FORMAT)}) -> Exchange Tag Missing")
             continue
 
         ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) and ipo_price is not None else ""
