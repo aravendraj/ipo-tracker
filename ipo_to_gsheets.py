@@ -824,3 +824,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+date_tag = end_dt.strftime("%Y-%m-%d")
+    csv_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.csv"
+    xlsx_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.xlsx"
+
+    df_main.to_csv(csv_filename, index=False)
+    with pd.ExcelWriter(xlsx_filename, engine="openpyxl") as writer:
+        df_main.to_excel(writer, sheet_name=MAINBOARD_TAB_NAME, index=False)
+
+    print(f"Saved local exports: {csv_filename} and {xlsx_filename}")
