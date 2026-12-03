@@ -30,3 +30,19 @@ jobs:
         env:
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
         run: python ipo_to_gsheets.py
+      - name: Email IPO tracker files
+        if: success()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          to: ${{ secrets.MAIL_TO }}
+          from: ${{ secrets.MAIL_USERNAME }}
+          subject: "IPO Anchor Lock-in Tracker — Mainboard IPOs"
+          body: "Automated run completed for Mainboard_IPOs. Latest CSV and Excel exports are attached."
+          attachments: |
+            Mainboard_IPOs_*.csv
+            Mainboard_IPOs_*.xlsx
