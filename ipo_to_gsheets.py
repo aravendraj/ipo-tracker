@@ -820,7 +820,8 @@ def main():
     client = gspread.authorize(creds)
     spreadsheet = client.open(GOOGLE_SHEET_NAME)
     write_df_to_tab(spreadsheet, MAINBOARD_TAB_NAME, df_main)
-   date_tag = end_dt.strftime("%Y-%m-%d")
+
+    date_tag = end_dt.strftime("%Y-%m-%d")
     csv_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.csv"
     xlsx_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.xlsx"
 
@@ -830,6 +831,6 @@ def main():
 
     print(f"Saved local exports: {csv_filename} and {xlsx_filename}")
 
-    if __name__ == "__main__":
-      main()
-    
+
+if __name__ == "__main__":
+    main()
