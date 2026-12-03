@@ -495,6 +495,87 @@ def calc_pct_change(current_val, base_val):
         return ""
 
 
+def apply_current_gain_color_coding(spreadsheet, worksheet, num_rows):
+    """
+    Applies conditional formatting to Column K (index 10: 'Current Gain %'):
+    - Positive (> 0): soft green fill with dark green text
+    - Negative (< 0): soft red fill with dark red text
+    """
+    sheet_id = worksheet.id
+    end_row_index = max(num_rows + 1, 2)  # 0-based exclusive end row (row 1 is header -> index 1+)
+
+    # Fetch existing conditional format rules on this sheet so we can clear old ones cleanly
+    meta = spreadsheet.fetch_sheet_metadata()
+    delete_requests = []
+    for sh in meta.get("sheets", []):
+        props = sh.get("properties", {})
+        if props.get("sheetId") == sheet_id:
+            existing_rules = sh.get("conditionalFormats", [])
+            for idx in range(len(existing_rules) - 1, -1, -1):
+                delete_requests.append({
+                    "deleteConditionalFormatRule": {
+                        "sheetId": sheet_id,
+                        "index": idx,
+                    }
+                })
+            break
+
+    col_k_range = {
+        "sheetId": sheet_id,
+        "startRowIndex": 1,
+        "endRowIndex": end_row_index,
+        "startColumnIndex": 10,  # Column K
+        "endColumnIndex": 11,
+    }
+
+    positive_rule = {
+        "addConditionalFormatRule": {
+            "rule": {
+                "ranges": [col_k_range],
+                "booleanRule": {
+                    "condition": {
+                        "type": "NUMBER_GREATER",
+                        "values": [{"userEnteredValue": "0"}],
+                    },
+                    "format": {
+                        "backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.87},
+                        "textFormat": {
+                            "foregroundColor": {"red": 0.06, "green": 0.40, "blue": 0.14},
+                            "bold": True,
+                        },
+                    },
+                },
+            },
+            "index": 0,
+        }
+    }
+
+    negative_rule = {
+        "addConditionalFormatRule": {
+            "rule": {
+                "ranges": [col_k_range],
+                "booleanRule": {
+                    "condition": {
+                        "type": "NUMBER_LESS",
+                        "values": [{"userEnteredValue": "0"}],
+                    },
+                    "format": {
+                        "backgroundColor": {"red": 0.99, "green": 0.86, "blue": 0.86},
+                        "textFormat": {
+                            "foregroundColor": {"red": 0.60, "green": 0.08, "blue": 0.08},
+                            "bold": True,
+                        },
+                    },
+                },
+            },
+            "index": 1,
+        }
+    }
+
+    body = {"requests": delete_requests + [positive_rule, negative_rule]}
+    spreadsheet.batch_update(body)
+
+
 def write_df_to_tab(spreadsheet, tab_name, df):
     try:
         worksheet = spreadsheet.worksheet(tab_name)
@@ -506,6 +587,7 @@ def write_df_to_tab(spreadsheet, tab_name, df):
 
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows_to_write, value_input_option="RAW")
+    apply_current_gain_color_coding(spreadsheet, worksheet, len(clean_df))
 
 
 def main():
