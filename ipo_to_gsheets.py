@@ -19,19 +19,18 @@ warnings.filterwarnings("ignore")
 SERVICE_ACCOUNT_FILE = "service_account.json"
 GOOGLE_SHEET_NAME = "IPO Anchor Lock-in Tracker"
 MAINBOARD_TAB_NAME = "Mainboard_IPOs"
-SME_TAB_NAME = "SME_IPOs"
 START_DATE_STR = "2026-07-01"
 DATE_FORMAT = "%d-%b-%Y"
 
 STOP_WORDS = {
     "the", "and", "of", "for", "co", "company", "corp", "corporation",
     "industries", "industry", "solutions", "services", "enterprises",
-    "holdings", "ventures", "group",
+    "holdings", "ventures", "group", "india", "limited", "ltd", "private", "pvt",
 }
 
 NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                  "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://www.nseindia.com/",
@@ -39,7 +38,7 @@ NSE_HEADERS = {
 
 BSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                  "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "Origin": "https://www.bseindia.com",
@@ -79,149 +78,133 @@ def significant_tokens(name):
     return {w for w in norm.split() if len(w) >= 3 and w not in STOP_WORDS}
 
 
-def get_combined_nse_symbol_map():
-    urls = [
-        ("Mainboard", "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"),
-        ("SME", "https://nsearchives.nseindia.com/content/equities/SME_EQUITY_L.csv"),
-    ]
-    exact_symbols = {}
-    name_to_symbol = {}
-    token_entries = []
-
-    for segment, url in urls:
-        try:
-            resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            resp.raise_for_status()
-            df = pd.read_csv(StringIO(resp.text))
-            df.columns = [c.strip() for c in df.columns]
-
-            for _, row in df.iterrows():
-                raw_name = str(row.get("NAME OF COMPANY", "")).strip()
-                symbol = str(row.get("SYMBOL", "")).strip().upper()
-                series = str(row.get("SERIES", "EQ")).strip().upper()
-                if symbol:
-                    exact_symbols[symbol] = {
-                        "name": raw_name,
-                        "segment": segment,
-                        "series": "SM" if segment == "SME" else series,
-                    }
-                    clean_key = normalize_company_name(raw_name)
-                    if clean_key:
-                        name_to_symbol[clean_key] = symbol
-                        token_entries.append((significant_tokens(raw_name), symbol))
-        except Exception as e:
-            print(f"Warning loading {segment} list: {e}")
-
-    return exact_symbols, name_to_symbol, token_entries
+def is_debt_or_invalid_name(name):
+    s = str(name).strip()
+    if not s:
+        return True
+    if re.fullmatch(r"[A-Z0-9]{5,12}", s) and any(ch.isdigit() for ch in s):
+        return True
+    if re.search(r"\b(ncd|debenture|bond|g-sec|t-bill|sgb)\b", s, flags=re.IGNORECASE):
+        return True
+    return False
 
 
-def get_bse_scrip_map(bse_session):
-    urls = [
-        "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=&Scripcode=&industry=&segment=Equity&status=Active",
-        "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=M&Scripcode=&industry=&segment=Equity&status=Active",
-        "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=MT&Scripcode=&industry=&segment=Equity&status=Active",
-    ]
-    scrip_records = []
-    seen_codes = set()
+def load_nse_masters(start_dt):
+    today = pd.Timestamp(datetime.now().date())
+    mainboard_symbols = {}
+    sme_symbols = set()
+    sme_norm_names = set()
+    recent_nse_mainboard = []
 
-    for url in urls:
-        try:
-            resp = bse_session.get(url, timeout=15)
-            if resp.status_code != 200 or not resp.text.strip():
+    try:
+        r_sme = requests.get(
+            "https://nsearchives.nseindia.com/content/equities/SME_EQUITY_L.csv",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=20,
+        )
+        if r_sme.status_code == 200:
+            df_sme = pd.read_csv(StringIO(r_sme.text))
+            df_sme.columns = [c.strip() for c in df_sme.columns]
+            for _, row in df_sme.iterrows():
+                sym = str(row.get("SYMBOL", "")).strip().upper()
+                cname = str(row.get("NAME OF COMPANY", "")).strip()
+                if sym:
+                    sme_symbols.add(sym)
+                nk = normalize_company_name(cname)
+                if nk:
+                    sme_norm_names.add(nk)
+    except Exception as e:
+        print(f"Warning loading NSE SME list: {e}")
+
+    try:
+        r_eq = requests.get(
+            "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=20,
+        )
+        r_eq.raise_for_status()
+        df_eq = pd.read_csv(StringIO(r_eq.text))
+        df_eq.columns = [c.strip() for c in df_eq.columns]
+
+        for _, row in df_eq.iterrows():
+            sym = str(row.get("SYMBOL", "")).strip().upper()
+            cname = str(row.get("NAME OF COMPANY", "")).strip()
+            series = str(row.get("SERIES", "EQ")).strip().upper()
+            list_dt = pd.to_datetime(row.get("DATE OF LISTING", ""), errors="coerce")
+
+            if not sym or not cname or series not in {"EQ", "BE", "BZ"}:
                 continue
+
+            mainboard_symbols[sym] = {
+                "symbol": sym,
+                "name": cname,
+                "listing_dt": list_dt,
+                "norm": normalize_company_name(cname),
+                "tokens": significant_tokens(cname),
+            }
+
+            if pd.notna(list_dt) and (start_dt <= list_dt <= today):
+                recent_nse_mainboard.append({
+                    "Symbol": sym,
+                    "Company Name": cname,
+                    "Listing Date": list_dt,
+                    "Source": "NSE_EQUITY_L",
+                })
+    except Exception as e:
+        print(f"Warning loading NSE Mainboard list: {e}")
+
+    print(f"NSE EQUITY_L.csv found {len(recent_nse_mainboard)} Mainboard listings since {START_DATE_STR}.")
+    return mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard
+
+
+def load_bse_scrip_master(bse_session):
+    url = "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=&Scripcode=&industry=&segment=Equity&status=Active"
+    bse_mainboard = []
+    bse_sme_names = set()
+    bse_sme_codes = set()
+
+    try:
+        resp = bse_session.get(url, timeout=20)
+        if resp.status_code == 200 and resp.text.strip():
             data = resp.json()
             rows = data if isinstance(data, list) else data.get("Table", []) or data.get("data", [])
             for item in rows:
                 if not isinstance(item, dict):
                     continue
-                code = str(
-                    item.get("SCRIP_CD")
-                    or item.get("Scrip_Cd")
-                    or item.get("scrip_cd")
-                    or item.get("SC_CODE")
-                    or ""
-                ).strip().upper()
-                name = str(
-                    item.get("Scrip_Name")
-                    or item.get("Issuer_Name")
-                    or item.get("SC_NAME")
-                    or item.get("scrip_name")
-                    or ""
-                ).strip()
+                code = str(item.get("SCRIP_CD") or item.get("SC_CODE") or "").strip().upper()
+                name = str(item.get("Issuer_Name") or item.get("Scrip_Name") or item.get("SC_NAME") or "").strip()
                 group = str(item.get("GROUP") or item.get("Group") or "").strip().upper()
-                segment = "SME" if group in {"M", "MT", "MS", "ST"} else "Mainboard"
-                if (code or name) and code not in seen_codes:
+                norm = normalize_company_name(name)
+
+                if group in {"M", "MT", "MS", "ST"}:
                     if code:
-                        seen_codes.add(code)
-                    scrip_records.append({
+                        bse_sme_codes.add(code)
+                    if norm:
+                        bse_sme_names.add(norm)
+                    continue
+
+                if code and name and not is_debt_or_invalid_name(name):
+                    bse_mainboard.append({
                         "code": code,
                         "name": name,
-                        "segment": segment,
-                        "norm": normalize_company_name(name),
+                        "group": group,
+                        "norm": norm,
                         "tokens": significant_tokens(name),
                     })
-        except Exception:
-            continue
+    except Exception as e:
+        print(f"Warning loading BSE scrip master: {e}")
 
-    if scrip_records:
-        print(f"Loaded {len(scrip_records)} BSE scrip master entries.")
-    return scrip_records
-
-
-def resolve_bse_info_from_master(company_name, bse_master):
-    if not bse_master:
-        return None, None
-    q = normalize_company_name(company_name)
-    if not q:
-        return None, None
-    for entry in bse_master:
-        if entry["norm"] and entry["norm"] == q:
-            return entry["code"], entry["segment"]
-    q_tokens = significant_tokens(company_name)
-    best_code = None
-    best_seg = None
-    best_score = 0
-    for entry in bse_master:
-        if len(q) >= 6 and entry["norm"] and (q in entry["norm"] or entry["norm"] in q):
-            return entry["code"], entry["segment"]
-        e_tokens = entry["tokens"]
-        if q_tokens and e_tokens:
-            overlap = len(q_tokens & e_tokens)
-            if overlap > 0 and (overlap == len(q_tokens) or overlap >= 2):
-                score = overlap / max(len(q_tokens), len(e_tokens))
-                if score > best_score:
-                    best_score = score
-                    best_code = entry["code"]
-                    best_seg = entry["segment"]
-    return best_code, best_seg
+    print(f"Loaded {len(bse_mainboard)} BSE Mainboard scrips and {len(bse_sme_codes)} BSE SME scrips.")
+    return bse_mainboard, bse_sme_names, bse_sme_codes
 
 
-def match_nse_symbol_by_tokens(company_name, token_entries):
-    q_tokens = significant_tokens(company_name)
-    if not q_tokens:
-        return None
-    best_sym = None
-    best_score = 0
-    for entry_tokens, sym in token_entries:
-        if not entry_tokens:
-            continue
-        overlap = len(q_tokens & entry_tokens)
-        if overlap > 0 and (overlap == len(q_tokens) or overlap >= 2):
-            score = overlap / max(len(q_tokens), len(entry_tokens))
-            if score > best_score:
-                best_score = score
-                best_sym = sym
-    return best_sym
-
-
-def fetch_from_nse_api(session, start_dt):
+def fetch_nse_ipo_metadata(session):
     endpoints = [
         "https://www.nseindia.com/api/all-upcoming-issues?category=ipo",
         "https://www.nseindia.com/api/public-past-issues",
     ]
-    today = datetime.now()
-    records = []
-    seen = set()
+    meta_by_symbol = {}
+    meta_by_name = {}
 
     for url in endpoints:
         try:
@@ -230,81 +213,55 @@ def fetch_from_nse_api(session, start_dt):
                 continue
             data = r.json()
             items = data if isinstance(data, list) else data.get("data", []) or data.get("result", [])
-
             for item in items:
                 if not isinstance(item, dict):
                     continue
-
-                raw_symbol = str(item.get("symbol") or "").strip().upper()
-                company = str(
-                    item.get("companyName")
-                    or item.get("comName")
-                    or ""
-                ).strip()
-                if not company:
-                    continue
-                if re.fullmatch(r"[A-Z0-9]{6,10}", company) and not raw_symbol:
-                    raw_symbol = company
-
-                listing_raw = (
-                    item.get("listingDate")
-                    or item.get("listDate")
-                    or item.get("listing_date")
-                    or ""
-                )
-                listing_dt = pd.to_datetime(listing_raw, errors="coerce")
-                if pd.isna(listing_dt) or not (start_dt <= listing_dt <= today):
+                series = str(item.get("series") or item.get("segment") or "").strip().upper()
+                if "SM" in series or "DEBT" in series or "NCD" in series:
                     continue
 
-                series_hint = str(item.get("series") or item.get("segment") or "").strip().upper()
-                seg_hint = "SME" if "SM" in series_hint else ""
+                sym = str(item.get("symbol") or "").strip().upper()
+                cname = str(item.get("companyName") or item.get("comName") or "").strip()
+                if is_debt_or_invalid_name(cname):
+                    continue
 
-                price_raw = str(
-                    item.get("issuePrice")
-                    or item.get("cutOffPrice")
-                    or item.get("priceBand")
-                    or ""
-                )
+                price_raw = str(item.get("issuePrice") or item.get("cutOffPrice") or item.get("priceBand") or "")
                 nums = re.findall(r"\d+(?:\.\d+)?", price_raw.replace(",", ""))
                 issue_price = float(nums[-1]) if nums else None
 
-                allotment_raw = (
-                    item.get("allotmentDate")
-                    or item.get("basisOfAllotmentDate")
-                    or item.get("allotment_date")
-                    or ""
-                )
-                allotment_dt = pd.to_datetime(allotment_raw, errors="coerce")
+                allot_raw = item.get("allotmentDate") or item.get("basisOfAllotmentDate") or ""
+                allot_dt = pd.to_datetime(allot_raw, errors="coerce")
 
-                key = (normalize_company_name(company), listing_dt.strftime("%Y-%m-%d"))
-                if key in seen:
-                    continue
-                seen.add(key)
+                list_raw = item.get("listingDate") or item.get("listDate") or ""
+                list_dt = pd.to_datetime(list_raw, errors="coerce")
 
-                records.append({
-                    "Symbol": raw_symbol,
-                    "Company Name": company,
-                    "IPO Price": issue_price,
-                    "Allotment Date": allotment_dt,
-                    "Listing Date": listing_dt,
-                    "Segment Hint": seg_hint,
-                })
-        except Exception as e:
-            print(f"NSE IPO endpoint warning: {e}")
+                info = {
+                    "issue_price": issue_price,
+                    "allotment_dt": allot_dt,
+                    "listing_dt": list_dt,
+                    "company_name": cname,
+                }
+                if sym:
+                    meta_by_symbol[sym] = info
+                nk = normalize_company_name(cname)
+                if nk:
+                    meta_by_name[nk] = info
+        except Exception:
+            continue
 
-    return pd.DataFrame(records)
+    return meta_by_symbol, meta_by_name
 
 
-def fetch_from_chittorgarh_ipo(start_dt):
-    today = datetime.now()
-    pages = [
-        ("Mainboard", "https://www.chittorgarh.com/report/ipo-listing-date-wise-in-india/81/"),
-        ("SME", "https://www.chittorgarh.com/report/sme-ipo-listing-date-wise-in-india/126/"),
+def fetch_chittorgarh_mainboard_ipos(start_dt):
+    today = pd.Timestamp(datetime.now().date())
+    urls = [
+        "https://www.chittorgarh.com/report/ipo-listing-date-wise-in-india/81/",
+        "https://www.chittorgarh.com/report/ipo-subscription-listing-details/98/mainboard/10/",
     ]
     records = []
     seen = set()
 
-    for page_segment, url in pages:
+    for url in urls:
         try:
             resp = requests.get(
                 url,
@@ -314,11 +271,7 @@ def fetch_from_chittorgarh_ipo(start_dt):
             if resp.status_code != 200:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
-            tables = soup.find_all("table")
-            if not tables:
-                continue
-
-            for table in tables:
+            for table in soup.find_all("table"):
                 headers = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
                 if not headers:
                     first_tr = table.find("tr")
@@ -326,6 +279,7 @@ def fetch_from_chittorgarh_ipo(start_dt):
                         headers = [td.get_text(" ", strip=True).lower() for td in first_tr.find_all(["td", "th"])]
 
                 name_idx = next((i for i, h in enumerate(headers) if "company" in h or "issuer" in h or "ipo" in h), 0)
+                cat_idx = next((i for i, h in enumerate(headers) if "category" in h or "segment" in h), None)
                 list_idx = next((i for i, h in enumerate(headers) if "listing" in h or "list" in h), None)
                 price_idx = next((i for i, h in enumerate(headers) if "issue" in h or "price" in h or "offer" in h), None)
 
@@ -333,8 +287,13 @@ def fetch_from_chittorgarh_ipo(start_dt):
                     cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
                     if len(cols) <= name_idx:
                         continue
+
+                    if cat_idx is not None and cat_idx < len(cols):
+                        if "sme" in cols[cat_idx].lower():
+                            continue
+
                     company = re.sub(r"\s+IPO\s*$", "", cols[name_idx], flags=re.IGNORECASE).strip()
-                    if not company:
+                    if not company or is_debt_or_invalid_name(company):
                         continue
 
                     listing_dt = pd.NaT
@@ -354,52 +313,27 @@ def fetch_from_chittorgarh_ipo(start_dt):
                     if price_idx is not None and price_idx < len(cols):
                         nums = re.findall(r"\d+(?:\.\d+)?", cols[price_idx].replace(",", ""))
                         if nums:
-                            issue_price = float(nums[-1])
+                            candidates = [float(n) for n in nums if 1 <= float(n) <= 25000]
+                            if candidates:
+                                issue_price = candidates[-1]
 
-                    key = (normalize_company_name(company), listing_dt.strftime("%Y-%m-%d"))
+                    nk = normalize_company_name(company)
+                    key = (nk, listing_dt.strftime("%Y-%m-%d"))
                     if key in seen:
                         continue
                     seen.add(key)
 
                     records.append({
-                        "Symbol": "",
                         "Company Name": company,
-                        "IPO Price": issue_price,
-                        "Allotment Date": pd.NaT,
+                        "Norm Name": nk,
                         "Listing Date": listing_dt,
-                        "Segment Hint": page_segment,
+                        "Issue Price": issue_price,
                     })
         except Exception as e:
-            print(f"Chittorgarh IPO fetch warning ({url}): {e}")
+            print(f"Chittorgarh Mainboard warning ({url}): {e}")
 
-    return pd.DataFrame(records)
-
-
-def fetch_all_recent_ipos(session, start_dt):
-    df_nse = fetch_from_nse_api(session, start_dt)
-    df_chit = fetch_from_chittorgarh_ipo(start_dt)
-    combined = pd.concat([df_nse, df_chit], ignore_index=True)
-    if combined.empty:
-        return combined
-
-    combined["_norm_key"] = combined["Company Name"].apply(normalize_company_name)
-    combined["_date_key"] = pd.to_datetime(combined["Listing Date"]).dt.strftime("%Y-%m-%d")
-
-    seg_map = (
-        combined[combined["Segment Hint"].isin(["Mainboard", "SME"])]
-        .groupby(["_norm_key", "_date_key"])["Segment Hint"]
-        .first()
-        .to_dict()
-    )
-
-    combined = combined.sort_values(by="IPO Price", ascending=False, na_position="last")
-    combined = combined.drop_duplicates(subset=["_norm_key", "_date_key"], keep="first")
-    combined["Segment Hint"] = combined.apply(
-        lambda r: seg_map.get((r["_norm_key"], r["_date_key"]), r["Segment Hint"]),
-        axis=1,
-    )
-    combined = combined.sort_values(by=["Listing Date", "Company Name"], ascending=[False, True])
-    return combined.drop(columns=["_norm_key", "_date_key"]).reset_index(drop=True)
+    print(f"Chittorgarh Mainboard check found {len(records)} entries since {START_DATE_STR}.")
+    return records
 
 
 def download_nse_bhavcopy_for_date(dt):
@@ -432,13 +366,12 @@ def download_nse_bhavcopy_for_date(dt):
 
 
 def download_bse_bhavcopy_for_date(bse_session, dt):
-    ddmmyy = dt.strftime("%d%m%y")
-    ddmmyyyy = dt.strftime("%d%m%Y")
     yyyymmdd = dt.strftime("%Y%m%d")
+    ddmmyy = dt.strftime("%d%m%y")
     candidate_urls = [
         f"https://www.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{yyyymmdd}_F_0000.CSV",
+        f"https://beta.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{yyyymmdd}_F_0000.CSV",
         f"https://www.bseindia.com/download/BhavCopy/Equity/EQ_ISINCODE_{ddmmyy}.csv",
-        f"https://www.bseindia.com/download/BhavCopy/Equity/BSE_EQ_BHAVCOPY_{ddmmyyyy}.csv",
     ]
     for url in candidate_urls:
         try:
@@ -448,18 +381,21 @@ def download_bse_bhavcopy_for_date(bse_session, dt):
             df = pd.read_csv(StringIO(resp.text))
             df.columns = [c.strip().upper() for c in df.columns]
 
-            name_col = next((c for c in ["SC_NAME", "FININSTRMNM", "SECURITY NAME", "NAME"] if c in df.columns), None)
-            code_col = next((c for c in ["SC_CODE", "FININSTRMID", "TCKRSYMB", "SCRIP CODE"] if c in df.columns), None)
-            group_col = next((c for c in ["SC_GROUP", "SCTYSRS", "GROUP"] if c in df.columns), None)
-            open_col = next((c for c in ["OPEN", "OPNPRIC", "OPEN PRICE"] if c in df.columns), None)
-            close_col = next((c for c in ["CLOSE", "CLSPRIC", "CLOSE PRICE", "LAST"] if c in df.columns), None)
-            prev_col = next((c for c in ["PREVCLOSE", "PRVSCLSGPRIC", "PREV CLOSE"] if c in df.columns), None)
+            name_col = next((c for c in ["FININSTRMNM", "SC_NAME", "SECURITY NAME", "NAME"] if c in df.columns), None)
+            code_col = next((c for c in ["FININSTRMID", "SC_CODE", "SCRIP CODE"] if c in df.columns), None)
+            group_col = next((c for c in ["SCTYSRS", "SC_GROUP", "GROUP"] if c in df.columns), None)
+            open_col = next((c for c in ["OPNPRIC", "OPEN", "OPEN PRICE"] if c in df.columns), None)
+            close_col = next((c for c in ["CLSPRIC", "CLOSE", "CLOSE PRICE", "LAST"] if c in df.columns), None)
+            prev_col = next((c for c in ["PRVSCLSGPRIC", "PREVCLOSE", "PREV CLOSE"] if c in df.columns), None)
 
             if not (open_col and close_col and (name_col or code_col)):
                 continue
 
             bse_map = {}
             for _, r in df.iterrows():
+                grp_val = str(r.get(group_col, "")).strip().upper() if group_col else ""
+                if grp_val in {"M", "MT", "MS", "ST"}:
+                    continue
                 opn = pd.to_numeric(r.get(open_col), errors="coerce")
                 cls = pd.to_numeric(r.get(close_col), errors="coerce")
                 prev_cls = pd.to_numeric(r.get(prev_col), errors="coerce") if prev_col else None
@@ -467,7 +403,6 @@ def download_bse_bhavcopy_for_date(bse_session, dt):
                     continue
                 raw_name = str(r.get(name_col, "")).strip() if name_col else ""
                 code_val = str(r.get(code_col, "")).strip().upper() if code_col else ""
-                grp_val = str(r.get(group_col, "")).strip().upper() if group_col else ""
                 norm_name = normalize_company_name(raw_name)
                 entry = {
                     "open": round(float(opn), 2),
@@ -487,41 +422,6 @@ def download_bse_bhavcopy_for_date(bse_session, dt):
         except Exception:
             continue
     return None
-
-
-def match_bse_entry(company_name, bse_map, bse_code_hint=None):
-    if not bse_map:
-        return None
-
-    if bse_code_hint:
-        code_key = f"CODE:{str(bse_code_hint).strip().upper()}"
-        if code_key in bse_map:
-            return bse_map[code_key]
-
-    q = normalize_company_name(company_name)
-    if not q:
-        return None
-    if q in bse_map:
-        return bse_map[q]
-
-    q_tokens = significant_tokens(company_name)
-    best_entry = None
-    best_score = 0
-
-    for key, val in bse_map.items():
-        if key.startswith("CODE:"):
-            continue
-        if len(q) >= 6 and (q in key or key in q):
-            return val
-        entry_tokens = val.get("tokens") or set()
-        if q_tokens and entry_tokens:
-            overlap = len(q_tokens & entry_tokens)
-            if overlap > 0 and (overlap == len(q_tokens) or overlap >= 2):
-                score = overlap / max(len(q_tokens), len(entry_tokens))
-                if score > best_score:
-                    best_score = score
-                    best_entry = val
-    return best_entry
 
 
 def get_two_latest_bhavcopy_maps(bse_session):
@@ -571,20 +471,79 @@ def fetch_nse_quote_prices(session, symbol):
     return None, None
 
 
-def get_anchor_base_date(allotment_dt, listing_dt):
-    if pd.notna(allotment_dt):
-        return pd.Timestamp(allotment_dt).normalize()
-    return pd.Timestamp(listing_dt).normalize() - timedelta(days=1)
+def fetch_bse_quote_prices(bse_session, scrip_code):
+    if not scrip_code:
+        return None, None
+    try:
+        url = f"https://api.bseindia.com/BseIndiaAPI/api/getScripHeaderData/w?Debtflag=&scripcode={scrip_code}&seriesid="
+        r = bse_session.get(url, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            curr = data.get("CurrRate", {})
+            ltp = pd.to_numeric(curr.get("LTP"), errors="coerce")
+            prev = pd.to_numeric(curr.get("PrevClose"), errors="coerce")
+            cmp_val = round(float(ltp), 2) if pd.notna(ltp) and ltp > 0 else None
+            prev_val = round(float(prev), 2) if pd.notna(prev) and prev > 0 else None
+            return cmp_val, prev_val
+    except Exception:
+        pass
+    return None, None
 
 
-def calc_anchor_unlock_date(base_dt, lockin_days):
-    return base_dt + timedelta(days=int(lockin_days))
+def resolve_bse_scrip(company_name, bse_mainboard_list):
+    q = normalize_company_name(company_name)
+    if not q:
+        return None
+    for entry in bse_mainboard_list:
+        if entry["norm"] and entry["norm"] == q:
+            return entry
+    q_tokens = significant_tokens(company_name)
+    best_entry = None
+    best_score = 0
+    for entry in bse_mainboard_list:
+        if len(q) >= 7 and entry["norm"] and (q in entry["norm"] or entry["norm"] in q):
+            return entry
+        e_tokens = entry["tokens"]
+        if q_tokens and e_tokens:
+            overlap = len(q_tokens & e_tokens)
+            if overlap >= 2 and overlap == len(q_tokens):
+                score = overlap / max(len(q_tokens), len(e_tokens))
+                if score > best_score:
+                    best_score = score
+                    best_entry = entry
+    return best_entry
+
+
+def match_bse_bhav_entry(company_name, bse_map, bse_code=None):
+    if not bse_map:
+        return None
+    if bse_code and f"CODE:{bse_code}" in bse_map:
+        return bse_map[f"CODE:{bse_code}"]
+    q = normalize_company_name(company_name)
+    if not q:
+        return None
+    if q in bse_map:
+        return bse_map[q]
+    q_tokens = significant_tokens(company_name)
+    for key, val in bse_map.items():
+        if key.startswith("CODE:"):
+            continue
+        if len(q) >= 7 and (q in key or key in q):
+            return val
+        e_tokens = val.get("tokens") or set()
+        if q_tokens and e_tokens and len(q_tokens) >= 2 and q_tokens.issubset(e_tokens):
+            return val
+    return None
 
 
 def compute_anchor_lockin_dates(allotment_dt, listing_dt):
-    base_dt = get_anchor_base_date(allotment_dt, listing_dt)
-    lockin_50_dt = calc_anchor_unlock_date(base_dt, 30)
-    lockin_rem_50_dt = calc_anchor_unlock_date(base_dt, 90)
+    if pd.notna(allotment_dt):
+        base_dt = pd.Timestamp(allotment_dt).normalize()
+    else:
+        base_dt = pd.Timestamp(listing_dt).normalize() - timedelta(days=1)
+
+    lockin_50_dt = base_dt + timedelta(days=30)
+    lockin_rem_50_dt = base_dt + timedelta(days=90)
     window_90_end_dt = pd.Timestamp(listing_dt).normalize() + timedelta(days=90)
 
     return (
@@ -607,23 +566,6 @@ def calc_pct_change(current_val, base_val):
         return ""
 
 
-def check_valid_record(rec):
-    if rec.get("Exchange / Symbol") in ("", None, "Not Found"):
-        return False, "Exchange/Symbol Not Found"
-    name = str(rec.get("Company Name") or "").strip()
-    if not name or re.fullmatch(r"[A-Z0-9]{6,10}", name):
-        return False, "Missing or raw symbol Company Name"
-    if not rec.get("Listing Date"):
-        return False, "Missing Listing Date"
-    has_any_price = any(
-        rec.get(k) not in ("", None)
-        for k in ["Today's Close", "IPO Listing Day Closure Price", "IPO Price"]
-    )
-    if not has_any_price:
-        return False, "Missing all price fields"
-    return True, "OK"
-
-
 def write_df_to_tab(spreadsheet, tab_name, df):
     try:
         worksheet = spreadsheet.worksheet(tab_name)
@@ -637,163 +579,179 @@ def write_df_to_tab(spreadsheet, tab_name, df):
     worksheet.update(range_name="A1", values=rows_to_write, value_input_option="RAW")
 
 
-def export_split_sheets(df_mainboard, df_sme):
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    raw_secret = os.environ.get("GCP_SERVICE_ACCOUNT_JSON")
-    if raw_secret:
-        creds = Credentials.from_service_account_info(json.loads(raw_secret), scopes=scopes)
-    else:
-        creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=scopes)
-
-    client = gspread.authorize(creds)
-    spreadsheet = client.open(GOOGLE_SHEET_NAME)
-
-    write_df_to_tab(spreadsheet, MAINBOARD_TAB_NAME, df_mainboard)
-    write_df_to_tab(spreadsheet, SME_TAB_NAME, df_sme)
-
-
 def main():
     start_dt = pd.to_datetime(START_DATE_STR)
-    session = create_nse_session()
+    nse_session = create_nse_session()
     bse_session = create_bse_session()
-    exact_symbols, name_to_symbol, token_entries = get_combined_nse_symbol_map()
-    bse_master = get_bse_scrip_map(bse_session)
-    df_ipos = fetch_all_recent_ipos(session, start_dt)
+
+    mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard = load_nse_masters(start_dt)
+    bse_mainboard_list, bse_sme_names, bse_sme_codes = load_bse_scrip_master(bse_session)
+    meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
+    chit_mainboard = fetch_chittorgarh_mainboard_ipos(start_dt)
+
+    chit_by_norm = {item["Norm Name"]: item for item in chit_mainboard}
+
+    candidates = {}
+
+    for item in recent_nse_mainboard:
+        sym = item["Symbol"]
+        cname = item["Company Name"]
+        nk = normalize_company_name(cname)
+        if sym in sme_symbols or nk in sme_norm_names or is_debt_or_invalid_name(cname):
+            continue
+        candidates[f"NSE:{sym}"] = {
+            "nse_symbol": sym,
+            "company_name": cname,
+            "norm_name": nk,
+            "listing_dt": item["Listing Date"],
+        }
+
+    nse_norm_set = {v["norm_name"] for v in candidates.values()}
+
+    for item in chit_mainboard:
+        nk = item["Norm Name"]
+        if not nk or nk in sme_norm_names or nk in bse_sme_names or nk in nse_norm_set:
+            continue
+
+        matched_sym = None
+        for sym, info in mainboard_symbols.items():
+            if info["norm"] == nk:
+                matched_sym = sym
+                break
+
+        if matched_sym:
+            key = f"NSE:{matched_sym}"
+            if key not in candidates:
+                candidates[key] = {
+                    "nse_symbol": matched_sym,
+                    "company_name": mainboard_symbols[matched_sym]["name"],
+                    "norm_name": nk,
+                    "listing_dt": item["Listing Date"],
+                }
+        else:
+            bse_entry = resolve_bse_scrip(item["Company Name"], bse_mainboard_list)
+            bse_code = bse_entry["code"] if bse_entry else ""
+            if bse_code in bse_sme_codes:
+                continue
+            dedup_key = f"BSE:{bse_code}" if bse_code else f"NAME:{nk}:{item['Listing Date'].strftime('%Y-%m-%d')}"
+            if dedup_key not in candidates:
+                candidates[dedup_key] = {
+                    "nse_symbol": None,
+                    "bse_code_hint": bse_code,
+                    "company_name": bse_entry["name"] if bse_entry else item["Company Name"],
+                    "norm_name": nk,
+                    "listing_dt": item["Listing Date"],
+                }
 
     nse_listing_cache = {}
     bse_listing_cache = {}
     latest_nse, prev_nse, latest_bse, prev_bse = get_two_latest_bhavcopy_maps(bse_session)
 
-    mainboard_rows = []
-    sme_rows = []
-    sme_candidates = 0
-    sme_excluded = []
+    output_rows = []
+    skipped_logs = []
 
-    for _, row in df_ipos.iterrows():
-        raw_sym = str(row.get("Symbol") or "").strip().upper()
-        company = row["Company Name"]
-        ipo_price = row["IPO Price"]
-        allotment_dt = row["Allotment Date"]
-        listing_dt = row["Listing Date"]
-        seg_hint = str(row.get("Segment Hint") or "").strip()
+    for _, cand in candidates.items():
+        nse_sym = cand.get("nse_symbol")
+        cname = cand["company_name"]
+        nk = cand["norm_name"]
+        listing_dt = cand["listing_dt"]
+        bse_code_hint = cand.get("bse_code_hint")
 
-        nse_symbol = None
-        if raw_sym in exact_symbols:
-            nse_symbol = raw_sym
-        elif company.upper() in exact_symbols:
-            nse_symbol = company.upper()
-        else:
-            clean_q = normalize_company_name(company)
-            nse_symbol = name_to_symbol.get(clean_q) or match_nse_symbol_by_tokens(company, token_entries)
-
-        official_name = exact_symbols[nse_symbol]["name"] if nse_symbol in exact_symbols else company
-        bse_code_hint, bse_seg_hint = resolve_bse_info_from_master(official_name, bse_master)
         if not bse_code_hint:
-            bse_code_hint, bse_seg_hint = resolve_bse_info_from_master(company, bse_master)
+            bse_entry = resolve_bse_scrip(cname, bse_mainboard_list)
+            bse_code_hint = bse_entry["code"] if bse_entry else None
+
+        ipo_price = None
+        allotment_dt = pd.NaT
+
+        if nse_sym and nse_sym in meta_by_sym:
+            ipo_price = meta_by_sym[nse_sym]["issue_price"]
+            allotment_dt = meta_by_sym[nse_sym]["allotment_dt"]
+        if ipo_price is None and nk in meta_by_name:
+            ipo_price = meta_by_name[nk]["issue_price"]
+            if pd.isna(allotment_dt):
+                allotment_dt = meta_by_name[nk]["allotment_dt"]
+        if ipo_price is None and nk in chit_by_norm:
+            ipo_price = chit_by_norm[nk]["Issue Price"]
 
         iso_date_key = listing_dt.strftime("%Y-%m-%d")
         if iso_date_key not in nse_listing_cache:
             nse_listing_cache[iso_date_key] = download_nse_bhavcopy_for_date(listing_dt) or {}
-            time.sleep(0.2)
+            time.sleep(0.15)
         if iso_date_key not in bse_listing_cache:
             bse_listing_cache[iso_date_key] = download_bse_bhavcopy_for_date(bse_session, listing_dt) or {}
-            time.sleep(0.2)
+            time.sleep(0.15)
 
         open_p = ""
         close_p = ""
         today_close = ""
         yesterday_close = ""
-        exchange_tag = "Not Found"
-        bse_group_found = ""
+        exchange_tag = ""
 
-        listing_prices = nse_listing_cache[iso_date_key].get(nse_symbol) if nse_symbol else None
-        if listing_prices:
-            open_p, close_p = listing_prices["open"], listing_prices["close"]
-            exchange_tag = f"NSE:{nse_symbol}"
+        if nse_sym:
+            exchange_tag = f"NSE:{nse_sym}"
+            list_px = nse_listing_cache[iso_date_key].get(nse_sym)
+            if list_px:
+                open_p, close_p = list_px["open"], list_px["close"]
 
-        live_cmp, live_prev_close = fetch_nse_quote_prices(session, nse_symbol)
-        if nse_symbol and nse_symbol in latest_nse:
-            today_close = latest_nse[nse_symbol]["close"]
-            exchange_tag = f"NSE:{nse_symbol}"
-        elif live_cmp is not None:
-            today_close = live_cmp
-            exchange_tag = f"NSE:{nse_symbol}"
+            if nse_sym in latest_nse:
+                today_close = latest_nse[nse_sym]["close"]
+            if nse_sym in prev_nse:
+                yesterday_close = prev_nse[nse_sym]["close"]
+            elif nse_sym in latest_nse and latest_nse[nse_sym].get("prev_close") is not None:
+                yesterday_close = latest_nse[nse_sym]["prev_close"]
 
-        if nse_symbol and nse_symbol in prev_nse:
-            yesterday_close = prev_nse[nse_symbol]["close"]
-        elif nse_symbol and nse_symbol in latest_nse and latest_nse[nse_symbol].get("prev_close") is not None:
-            yesterday_close = latest_nse[nse_symbol]["prev_close"]
-        elif live_prev_close is not None:
-            yesterday_close = live_prev_close
+            if today_close == "" or yesterday_close == "":
+                live_cmp, live_prev = fetch_nse_quote_prices(nse_session, nse_sym)
+                if today_close == "" and live_cmp is not None:
+                    today_close = live_cmp
+                if yesterday_close == "" and live_prev is not None:
+                    yesterday_close = live_prev
 
         if open_p == "" or close_p == "" or today_close == "" or yesterday_close == "":
-            bse_list_match = (
-                match_bse_entry(official_name, bse_listing_cache[iso_date_key], bse_code_hint)
-                or match_bse_entry(company, bse_listing_cache[iso_date_key], bse_code_hint)
-            )
-            bse_latest_match = (
-                match_bse_entry(official_name, latest_bse, bse_code_hint)
-                or match_bse_entry(company, latest_bse, bse_code_hint)
-            )
-            bse_prev_match = (
-                match_bse_entry(official_name, prev_bse, bse_code_hint)
-                or match_bse_entry(company, prev_bse, bse_code_hint)
-            )
+            bse_list_m = match_bse_bhav_entry(cname, bse_listing_cache[iso_date_key], bse_code_hint)
+            bse_lat_m = match_bse_bhav_entry(cname, latest_bse, bse_code_hint)
+            bse_prv_m = match_bse_bhav_entry(cname, prev_bse, bse_code_hint)
 
-            best_bse = bse_latest_match or bse_prev_match or bse_list_match
-            if best_bse:
-                bse_group_found = best_bse.get("group", "")
-
-            if open_p == "" and bse_list_match:
-                open_p = bse_list_match["open"]
-            if close_p == "" and bse_list_match:
-                close_p = bse_list_match["close"]
-            if today_close == "" and bse_latest_match:
-                today_close = bse_latest_match["close"]
-            if yesterday_close == "":
-                if bse_prev_match:
-                    yesterday_close = bse_prev_match["close"]
-                elif bse_latest_match and bse_latest_match.get("prev_close") is not None:
-                    yesterday_close = bse_latest_match["prev_close"]
-
-            if best_bse:
-                bse_code = best_bse.get("code") or bse_code_hint or ""
-                exchange_tag = f"BSE:{bse_code}" if bse_code else "BSE"
-            elif nse_symbol:
-                exchange_tag = f"NSE:{nse_symbol}"
-            elif bse_code_hint:
+            best_bse = bse_lat_m or bse_prv_m or bse_list_m
+            if best_bse and not exchange_tag:
+                code_found = best_bse.get("code") or bse_code_hint or ""
+                exchange_tag = f"BSE:{code_found}" if code_found else "BSE"
+            elif bse_code_hint and not exchange_tag:
                 exchange_tag = f"BSE:{bse_code_hint}"
 
-        if today_close == "" and close_p != "":
-            today_close = close_p
+            if open_p == "" and bse_list_m:
+                open_p = bse_list_m["open"]
+            if close_p == "" and bse_list_m:
+                close_p = bse_list_m["close"]
+            if today_close == "" and bse_lat_m:
+                today_close = bse_lat_m["close"]
+            if yesterday_close == "":
+                if bse_prv_m:
+                    yesterday_close = bse_prv_m["close"]
+                elif bse_lat_m and bse_lat_m.get("prev_close") is not None:
+                    yesterday_close = bse_lat_m["prev_close"]
 
-        # Segment priority: NSE exact list -> Chittorgarh SME page -> BSE group/master -> Mainboard
-        if nse_symbol and nse_symbol in exact_symbols:
-            final_segment = exact_symbols[nse_symbol]["segment"]
-        elif seg_hint == "SME":
-            final_segment = "SME"
-        elif bse_group_found in {"M", "MT", "MS", "ST"} or bse_seg_hint == "SME":
-            final_segment = "SME"
-        elif seg_hint == "Mainboard":
-            final_segment = "Mainboard"
-        else:
-            final_segment = "Mainboard"
+            if (today_close == "" or yesterday_close == "") and bse_code_hint:
+                b_cmp, b_prev = fetch_bse_quote_prices(bse_session, bse_code_hint)
+                if today_close == "" and b_cmp is not None:
+                    today_close = b_cmp
+                if yesterday_close == "" and b_prev is not None:
+                    yesterday_close = b_prev
 
-        if final_segment == "SME":
-            sme_candidates += 1
+        if not exchange_tag or today_close == "":
+            skipped_logs.append(f"{cname} ({listing_dt.strftime(DATE_FORMAT)}) -> Tag={exchange_tag or 'None'}, Close={today_close or 'None'}")
+            continue
 
-        ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) else ""
+        ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) and ipo_price is not None else ""
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
         anchor_50_end, anchor_rem_50_end, window_90_end = compute_anchor_lockin_dates(allotment_dt, listing_dt)
 
-        record = {
+        output_rows.append({
             "_sort_dt": listing_dt,
-            "Company Name": official_name,
+            "Company Name": cname,
             "Exchange / Symbol": exchange_tag,
             "IPO Price": ipo_val,
             "Listing Date": listing_dt.strftime(DATE_FORMAT),
@@ -807,21 +765,23 @@ def main():
             "Anchor 50% Lock-in End Date": anchor_50_end,
             "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
             "90-Day Window End Date": window_90_end,
-        }
+        })
 
-        is_valid, reason = check_valid_record(record)
-        if not is_valid:
-            if final_segment == "SME":
-                sme_excluded.append(f"{official_name} ({listing_dt.strftime(DATE_FORMAT)}) -> {reason}")
-            time.sleep(0.15)
-            continue
+        time.sleep(0.1)
 
-        if final_segment == "SME":
-            sme_rows.append(record)
-        else:
-            mainboard_rows.append(record)
-
-        time.sleep(0.15)
+    exported_keys = {
+        (normalize_company_name(r["Company Name"]), r["Listing Date"])
+        for r in output_rows
+    }
+    missing_from_sheet = [
+        f"{c['company_name']} ({c['listing_dt'].strftime(DATE_FORMAT)})"
+        for c in candidates.values()
+        if (c["norm_name"], c["listing_dt"].strftime(DATE_FORMAT)) not in exported_keys
+    ]
+    if missing_from_sheet:
+        print(f"Audit: {len(missing_from_sheet)} discovered Mainboard candidates were not exported:")
+        for item in missing_from_sheet:
+            print(f"  - {item}")
 
     columns = [
         "Company Name",
@@ -840,28 +800,31 @@ def main():
         "90-Day Window End Date",
     ]
 
-    df_main = pd.DataFrame(mainboard_rows)
+    df_main = pd.DataFrame(output_rows)
     if not df_main.empty:
         df_main = df_main.sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
     else:
         df_main = pd.DataFrame(columns=columns)
 
-    df_sme = pd.DataFrame(sme_rows)
-    if not df_sme.empty:
-        df_sme = df_sme.sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
-    else:
-        df_sme = pd.DataFrame(columns=columns)
-
-    print(
-        f"Exported {len(df_main)} Mainboard IPOs and {len(df_sme)} SME IPOs "
-        f"(SME candidates seen: {sme_candidates}, excluded: {len(sme_excluded)})."
-    )
-    if sme_excluded:
-        print("SME exclusion reasons:")
-        for item in sme_excluded[:15]:
+    print(f"Exported {len(df_main)} valid Mainboard IPOs (NSE + BSE) from {START_DATE_STR} to present.")
+    if skipped_logs:
+        print(f"Skipped {len(skipped_logs)} incomplete rows:")
+        for item in skipped_logs[:20]:
             print(f"  - {item}")
 
-    export_split_sheets(df_main, df_sme)
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    raw_secret = os.environ.get("GCP_SERVICE_ACCOUNT_JSON")
+    if raw_secret:
+        creds = Credentials.from_service_account_info(json.loads(raw_secret), scopes=scopes)
+    else:
+        creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=scopes)
+
+    client = gspread.authorize(creds)
+    spreadsheet = client.open(GOOGLE_SHEET_NAME)
+    write_df_to_tab(spreadsheet, MAINBOARD_TAB_NAME, df_main)
 
 
 if __name__ == "__main__":
