@@ -822,9 +822,9 @@ def main():
     write_df_to_tab(spreadsheet, MAINBOARD_TAB_NAME, df_main)
 
 
-if __name__ == "__main__":
+    if __name__ == "__main__":
     main()
-date_tag = end_dt.strftime("%Y-%m-%d")
+    date_tag = end_dt.strftime("%Y-%m-%d")
     csv_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.csv"
     xlsx_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.xlsx"
 
