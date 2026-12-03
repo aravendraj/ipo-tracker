@@ -80,7 +80,7 @@ def significant_tokens(name):
 
 def is_debt_or_invalid_name(name):
     s = str(name).strip()
-    if not s:
+    if not s or len(s) < 3:
         return True
     if re.fullmatch(r"[A-Z0-9]{5,12}", s) and any(ch.isdigit() for ch in s):
         return True
@@ -95,16 +95,18 @@ def parse_flexible_date(val):
     s = str(val).strip()
     if not s:
         return pd.NaT
+    # Clean occasional double-hyphen typos like "31Aug--2026"
+    s_clean = re.sub(r"-{2,}", "-", s)
+    s_clean = re.sub(r"(\d{1,2})([A-Za-z]{3})-(\d{4})", r"\1-\2-\3", s_clean)
     for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%b %d, %Y", "%d %b %Y"):
         try:
-            return pd.Timestamp(datetime.strptime(s, fmt))
+            return pd.Timestamp(datetime.strptime(s_clean, fmt))
         except Exception:
             continue
-    return pd.to_datetime(s, errors="coerce")
+    return pd.to_datetime(s_clean, errors="coerce")
 
 
-def load_nse_masters(start_dt):
-    today = pd.Timestamp(datetime.now().date())
+def load_nse_masters(start_dt, end_dt):
     mainboard_symbols = {}
     sme_symbols = set()
     sme_norm_names = set()
@@ -151,7 +153,7 @@ def load_nse_masters(start_dt):
             series = str(row.get("SERIES", "EQ")).strip().upper()
             list_dt = parse_flexible_date(row.get(date_col, ""))
 
-            if not sym or not cname or series in {"SM", "ST", "EM"}:
+            if not sym or not cname or series in {"SM", "ST", "EM"} or is_debt_or_invalid_name(cname):
                 continue
 
             mainboard_symbols[sym] = {
@@ -162,17 +164,16 @@ def load_nse_masters(start_dt):
                 "tokens": significant_tokens(cname),
             }
 
-            if pd.notna(list_dt) and (start_dt <= list_dt <= today):
+            if pd.notna(list_dt) and (start_dt <= list_dt <= end_dt):
                 recent_nse_mainboard.append({
                     "Symbol": sym,
                     "Company Name": cname,
                     "Listing Date": list_dt,
-                    "Source": "NSE_EQUITY_L",
                 })
     except Exception as e:
         print(f"Warning loading NSE Mainboard list: {e}")
 
-    print(f"NSE EQUITY_L.csv found {len(recent_nse_mainboard)} Mainboard listings since {START_DATE_STR}.")
+    print(f"NSE EQUITY_L.csv found {len(recent_nse_mainboard)} Mainboard listings in [{start_dt.strftime(DATE_FORMAT)} .. {end_dt.strftime(DATE_FORMAT)}].")
     return mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard
 
 
@@ -213,7 +214,6 @@ def load_bse_scrip_master(bse_session):
     except Exception as e:
         print(f"Warning loading BSE scrip master: {e}")
 
-    print(f"Loaded {len(bse_mainboard)} BSE Mainboard scrips and {len(bse_sme_codes)} BSE SME scrips.")
     return bse_mainboard, bse_sme_names, bse_sme_codes
 
 
@@ -271,8 +271,10 @@ def fetch_nse_ipo_metadata(session):
     return meta_by_symbol, meta_by_name
 
 
-def fetch_chittorgarh_mainboard_ipos(start_dt):
-    today = pd.Timestamp(datetime.now().date())
+def fetch_chittorgarh_mainboard_ipos(start_dt, end_dt):
+    """
+    Scrapes Chittorgarh's Mainboard IPO listing & subscription tables strictly within [start_dt, end_dt].
+    """
     urls = [
         "https://www.chittorgarh.com/report/ipo-listing-date-wise-in-india/81/",
         "https://www.chittorgarh.com/report/ipo-subscription-listing-details/98/mainboard/10/",
@@ -325,7 +327,7 @@ def fetch_chittorgarh_mainboard_ipos(start_dt):
                                 listing_dt = dt_try
                                 break
 
-                    if pd.isna(listing_dt) or not (start_dt <= listing_dt <= today):
+                    if pd.isna(listing_dt) or not (start_dt <= listing_dt <= end_dt):
                         continue
 
                     issue_price = None
@@ -351,7 +353,7 @@ def fetch_chittorgarh_mainboard_ipos(start_dt):
         except Exception as e:
             print(f"Chittorgarh Mainboard warning ({url}): {e}")
 
-    print(f"Chittorgarh Mainboard check found {len(records)} entries since {START_DATE_STR}.")
+    print(f"Chittorgarh Mainboard check found {len(records)} entries in [{start_dt.strftime(DATE_FORMAT)} .. {end_dt.strftime(DATE_FORMAT)}].")
     return records
 
 
@@ -455,12 +457,10 @@ def get_two_latest_bhavcopy_maps(bse_session):
             nmap = download_nse_bhavcopy_for_date(check_dt)
             if nmap:
                 nse_snapshots.append((nmap, check_dt))
-                print(f"Loaded NSE Bhavcopy #{len(nse_snapshots)} for {check_dt.strftime(DATE_FORMAT)}.")
         if len(bse_snapshots) < 2:
             bmap = download_bse_bhavcopy_for_date(bse_session, check_dt)
             if bmap:
                 bse_snapshots.append((bmap, check_dt))
-                print(f"Loaded BSE Bhavcopy #{len(bse_snapshots)} for {check_dt.strftime(DATE_FORMAT)}.")
         if len(nse_snapshots) >= 2 and len(bse_snapshots) >= 2:
             break
 
@@ -599,37 +599,55 @@ def write_df_to_tab(spreadsheet, tab_name, df):
 
 
 def main():
-    start_dt = pd.to_datetime(START_DATE_STR)
+    start_dt = pd.Timestamp(START_DATE_STR).normalize()
+    end_dt = pd.Timestamp(datetime.now().date()).normalize()
+
     nse_session = create_nse_session()
     bse_session = create_bse_session()
 
-    mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard = load_nse_masters(start_dt)
+    mainboard_symbols, sme_symbols, sme_norm_names, recent_nse_mainboard = load_nse_masters(start_dt, end_dt)
     bse_mainboard_list, bse_sme_names, bse_sme_codes = load_bse_scrip_master(bse_session)
     meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
-    chit_mainboard = fetch_chittorgarh_mainboard_ipos(start_dt)
+    chit_mainboard = fetch_chittorgarh_mainboard_ipos(start_dt, end_dt)
 
     chit_by_norm = {item["Norm Name"]: item for item in chit_mainboard}
 
     candidates = {}
+    seen_norm_dates = set()
 
     for item in recent_nse_mainboard:
         sym = item["Symbol"]
         cname = item["Company Name"]
+        list_dt = pd.Timestamp(item["Listing Date"]).normalize()
         nk = normalize_company_name(cname)
+
+        if not (start_dt <= list_dt <= end_dt):
+            continue
         if sym in sme_symbols or nk in sme_norm_names or is_debt_or_invalid_name(cname):
             continue
+
+        nd_key = (nk, list_dt.strftime("%Y-%m-%d"))
+        if nd_key in seen_norm_dates:
+            continue
+        seen_norm_dates.add(nd_key)
+
         candidates[f"NSE:{sym}"] = {
             "nse_symbol": sym,
             "company_name": cname,
             "norm_name": nk,
-            "listing_dt": item["Listing Date"],
+            "listing_dt": list_dt,
         }
-
-    nse_norm_set = {v["norm_name"] for v in candidates.values()}
 
     for item in chit_mainboard:
         nk = item["Norm Name"]
-        if not nk or nk in sme_norm_names or nk in bse_sme_names or nk in nse_norm_set:
+        list_dt = pd.Timestamp(item["Listing Date"]).normalize()
+        if not (start_dt <= list_dt <= end_dt):
+            continue
+        if not nk or nk in sme_norm_names or nk in bse_sme_names:
+            continue
+
+        nd_key = (nk, list_dt.strftime("%Y-%m-%d"))
+        if nd_key in seen_norm_dates:
             continue
 
         matched_sym = None
@@ -641,25 +659,27 @@ def main():
         if matched_sym:
             key = f"NSE:{matched_sym}"
             if key not in candidates:
+                seen_norm_dates.add(nd_key)
                 candidates[key] = {
                     "nse_symbol": matched_sym,
                     "company_name": mainboard_symbols[matched_sym]["name"],
                     "norm_name": nk,
-                    "listing_dt": item["Listing Date"],
+                    "listing_dt": list_dt,
                 }
         else:
             bse_entry = resolve_bse_scrip(item["Company Name"], bse_mainboard_list)
             bse_code = bse_entry["code"] if bse_entry else ""
             if bse_code in bse_sme_codes:
                 continue
-            dedup_key = f"BSE:{bse_code}" if bse_code else f"NAME:{nk}:{item['Listing Date'].strftime('%Y-%m-%d')}"
+            dedup_key = f"BSE:{bse_code}" if bse_code else f"NAME:{nk}:{list_dt.strftime('%Y-%m-%d')}"
             if dedup_key not in candidates:
+                seen_norm_dates.add(nd_key)
                 candidates[dedup_key] = {
                     "nse_symbol": None,
                     "bse_code_hint": bse_code,
                     "company_name": bse_entry["name"] if bse_entry else item["Company Name"],
                     "norm_name": nk,
-                    "listing_dt": item["Listing Date"],
+                    "listing_dt": list_dt,
                 }
 
     nse_listing_cache = {}
@@ -667,7 +687,7 @@ def main():
     latest_nse, prev_nse, latest_bse, prev_bse = get_two_latest_bhavcopy_maps(bse_session)
 
     output_rows = []
-    skipped_logs = []
+    seen_final_keys = set()
 
     for _, cand in candidates.items():
         nse_sym = cand.get("nse_symbol")
@@ -675,6 +695,13 @@ def main():
         nk = cand["norm_name"]
         listing_dt = cand["listing_dt"]
         bse_code_hint = cand.get("bse_code_hint")
+
+        if not (start_dt <= listing_dt <= end_dt):
+            continue
+
+        final_key = (nk, listing_dt.strftime("%Y-%m-%d"))
+        if final_key in seen_final_keys:
+            continue
 
         if not bse_code_hint:
             bse_entry = resolve_bse_scrip(cname, bse_mainboard_list)
@@ -762,8 +789,9 @@ def main():
             today_close = close_p
 
         if not exchange_tag:
-            skipped_logs.append(f"{cname} ({listing_dt.strftime(DATE_FORMAT)}) -> Exchange Tag Missing")
             continue
+
+        seen_final_keys.add(final_key)
 
         ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) and ipo_price is not None else ""
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
@@ -791,20 +819,6 @@ def main():
 
         time.sleep(0.1)
 
-    exported_keys = {
-        (normalize_company_name(r["Company Name"]), r["Listing Date"])
-        for r in output_rows
-    }
-    missing_from_sheet = [
-        f"{c['company_name']} ({c['listing_dt'].strftime(DATE_FORMAT)})"
-        for c in candidates.values()
-        if (c["norm_name"], c["listing_dt"].strftime(DATE_FORMAT)) not in exported_keys
-    ]
-    if missing_from_sheet:
-        print(f"Audit: {len(missing_from_sheet)} discovered Mainboard candidates were not exported:")
-        for item in missing_from_sheet:
-            print(f"  - {item}")
-
     columns = [
         "Company Name",
         "Exchange / Symbol",
@@ -824,15 +838,13 @@ def main():
 
     df_main = pd.DataFrame(output_rows)
     if not df_main.empty:
-        df_main = df_main.sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
+        df_main = df_main[
+            df_main["_sort_dt"].apply(lambda d: start_dt <= pd.Timestamp(d).normalize() <= end_dt)
+        ].sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
     else:
         df_main = pd.DataFrame(columns=columns)
 
-    print(f"Exported {len(df_main)} valid Mainboard IPOs (NSE + BSE) from {START_DATE_STR} to present.")
-    if skipped_logs:
-        print(f"Skipped {len(skipped_logs)} incomplete rows:")
-        for item in skipped_logs[:20]:
-            print(f"  - {item}")
+    print(f"Exported {len(df_main)} valid Mainboard IPOs (NSE + BSE) from {START_DATE_STR} to {end_dt.strftime('%Y-%m-%d')}.")
 
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
