@@ -544,7 +544,7 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
 
     gain_rules = []
     rule_idx = 0
-    for col_idx in (7, 10):  # Column H (Listing Gain %) and Column K (Current Gain %)
+    for col_idx in (6, 10):  # Column G (Listing Gain %) and Column K (Current Gain %)
         col_range = {
             "sheetId": sheet_id,
             "startRowIndex": 1,
