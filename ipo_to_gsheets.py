@@ -497,9 +497,9 @@ def calc_pct_change(current_val, base_val):
 
 def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
     """
-    1. Clears stale conditional format rules & existing tables on the worksheet.
+    1. Removes existing tables and conditional format rules safely.
     2. Applies green (> 0) / red (< 0) conditional formatting to:
-       - Column H (index 7): 'Listing Gain %'
+       - Column G (index 6): 'Listing Gain %'
        - Column K (index 10): 'Current Gain %'
     3. Converts A1:<last_col><last_row> into a native Google Sheets Table.
     """
@@ -507,7 +507,8 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
     end_row_index = max(num_rows + 1, 2)
 
     meta = spreadsheet.fetch_sheet_metadata({"includeGridData": False})
-    delete_requests = []
+    table_delete_requests = []
+    existing_rule_count = 0
 
     for sh in meta.get("sheets", []):
         props = sh.get("properties", {})
@@ -515,16 +516,8 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
             for tbl in sh.get("tables", []):
                 tbl_id = tbl.get("tableId")
                 if tbl_id:
-                    delete_requests.append({"deleteTable": {"tableId": tbl_id}})
-
-            existing_rules = sh.get("conditionalFormats", [])
-            for idx in range(len(existing_rules) - 1, -1, -1):
-                delete_requests.append({
-                    "deleteConditionalFormatRule": {
-                        "sheetId": sheet_id,
-                        "index": idx,
-                    }
-                })
+                    table_delete_requests.append({"deleteTable": {"tableId": tbl_id}})
+            existing_rule_count = len(sh.get("conditionalFormats", []))
             break
 
     pos_format = {
@@ -611,10 +604,23 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
         }
     }
 
+    for idx in range(existing_rule_count - 1, -1, -1):
+        try:
+            spreadsheet.batch_update({
+                "requests": [{
+                    "deleteConditionalFormatRule": {
+                        "sheetId": sheet_id,
+                        "index": idx,
+                    }
+                }]
+            })
+        except Exception:
+            pass
+
     try:
-        spreadsheet.batch_update({"requests": delete_requests + gain_rules + [table_request]})
+        spreadsheet.batch_update({"requests": table_delete_requests + gain_rules + [table_request]})
     except Exception:
-        spreadsheet.batch_update({"requests": delete_requests + gain_rules})
+        spreadsheet.batch_update({"requests": table_delete_requests + gain_rules})
 
 
 def write_df_to_tab(spreadsheet, tab_name, df):
