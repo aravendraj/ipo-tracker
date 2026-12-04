@@ -210,12 +210,13 @@ def parse_flexible_date(val):
 
 def get_anchor_lockin_schedule(listing_dt):
     if pd.isna(listing_dt):
-        return "", "", ""
+        return "", "", "", ""
     base = pd.Timestamp(listing_dt).normalize()
+    lockin_start = base.strftime(DATE_FORMAT)
     d_30 = (base + timedelta(days=29)).strftime(DATE_FORMAT)
     d_60 = (base + timedelta(days=89)).strftime(DATE_FORMAT)
     d_90 = (base + timedelta(days=90)).strftime(DATE_FORMAT)
-    return d_30, d_60, d_90
+    return lockin_start, d_30, d_60, d_90
 
 
 def fetch_nse_ipo_metadata(session):
@@ -787,7 +788,7 @@ def main():
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
-        anchor_50_end, anchor_rem_50_end, window_90_end = get_anchor_lockin_schedule(listing_dt)
+        lockin_start, anchor_50_end, anchor_rem_50_end, window_90_end = get_anchor_lockin_schedule(listing_dt)
 
         output_rows.append({
             "_sort_dt": listing_dt,
@@ -802,6 +803,7 @@ def main():
             "Yesterday's Close": yesterday_close,
             "Today vs Yesterday %": today_vs_prev_pct,
             "Current Gain %": current_gain_pct,
+            "Anchor Lock-in Start Date": lockin_start,
             "Anchor 50% Lock-in End Date": anchor_50_end,
             "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
             "90-Day Window End Date": window_90_end,
@@ -819,6 +821,7 @@ def main():
         "Yesterday's Close",
         "Today vs Yesterday %",
         "Current Gain %",
+        "Anchor Lock-in Start Date",
         "Anchor 50% Lock-in End Date",
         "Anchor Remaining 50% Lock-in End Date",
         "90-Day Window End Date",
