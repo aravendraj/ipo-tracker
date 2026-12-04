@@ -138,6 +138,15 @@ BSE_HEADERS = {
     "Referer": "https://www.bseindia.com/",
 }
 
+WEB_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+    "Referer": "https://www.chittorgarh.com/",
+    "Connection": "keep-alive",
+}
+
 
 def create_nse_session():
     session = requests.Session()
@@ -154,6 +163,16 @@ def create_bse_session():
     session.headers.update(BSE_HEADERS)
     try:
         session.get("https://www.bseindia.com/", timeout=15)
+    except Exception:
+        pass
+    return session
+
+
+def create_chittorgarh_session():
+    session = requests.Session()
+    session.headers.update(WEB_HEADERS)
+    try:
+        session.get("https://www.chittorgarh.com/", timeout=20)
     except Exception:
         pass
     return session
@@ -205,34 +224,48 @@ def fetch_chittorgarh_anchor_lockins():
     Mainboard anchor lock-in report pages without calculating fallback dates.
     """
     urls = [
+        "https://www.chittorgarh.com/report/mainboard-ipos-anchor-investors/163/mainboard/?year=2026",
+        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/?year=2026",
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/",
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry-in-next-30-days/181/mainboard/",
     ]
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
-    }
+    session = create_chittorgarh_session()
     lockin_map = {}
 
     for url in urls:
         try:
-            resp = requests.get(url, headers=headers, timeout=20)
-            if resp.status_code != 200:
-                continue
+            resp = session.get(url, timeout=25)
             soup = BeautifulSoup(resp.text, "html.parser")
-            for table in soup.find_all("table"):
-                th_cells = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
-                idx_30 = next((i for i, h in enumerate(th_cells) if "30" in h and ("lock" in h or "expir" in h)), None)
-                idx_90 = next((i for i, h in enumerate(th_cells) if "90" in h and ("lock" in h or "expir" in h)), None)
-                idx_exp = next((i for i, h in enumerate(th_cells) if "expir" in h), None)
+            tables = soup.find_all("table")
+            print(f"Chittorgarh URL {url} -> status={resp.status_code}, tables={len(tables)}")
+            if resp.status_code != 200 or not tables:
+                continue
 
-                for tr in table.find_all("tr")[1:]:
+            for table in tables:
+                header_cells = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
+                if not header_cells:
+                    first_tr = table.find("tr")
+                    if first_tr:
+                        header_cells = [c.get_text(" ", strip=True).lower() for c in first_tr.find_all(["th", "td"])]
+
+                cat_idx = next((i for i, h in enumerate(header_cells) if "type" in h or "category" in h or "segment" in h), None)
+                idx_30 = next((i for i, h in enumerate(header_cells) if "30" in h and ("lock" in h or "expir" in h or "date" in h)), None)
+                idx_90 = next((i for i, h in enumerate(header_cells) if "90" in h and ("lock" in h or "expir" in h or "date" in h)), None)
+                idx_exp = next((i for i, h in enumerate(header_cells) if "expir" in h), None)
+
+                tbody = table.find("tbody")
+                rows = tbody.find_all("tr") if tbody else table.find_all("tr")[1:]
+
+                for tr in rows:
                     cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-                    if not cols:
+                    if len(cols) < 2:
                         continue
+                    if cat_idx is not None and cat_idx < len(cols) and "sme" in cols[cat_idx].lower():
+                        continue
+
                     company = re.sub(r"\s+IPO\s*$", "", cols[0], flags=re.IGNORECASE).strip()
                     nk = normalize_company_name(company)
-                    if not nk:
+                    if not nk or nk in {"company", "total records"}:
                         continue
 
                     d30 = parse_flexible_date(cols[idx_30]) if (idx_30 is not None and idx_30 < len(cols)) else pd.NaT
@@ -263,7 +296,8 @@ def fetch_chittorgarh_anchor_lockins():
                         entry["lockin_50_dt"] = d30.normalize()
                     if pd.notna(d90) and pd.isna(entry["lockin_rem_50_dt"]):
                         entry["lockin_rem_50_dt"] = d90.normalize()
-        except Exception:
+        except Exception as exc:
+            print(f"Chittorgarh fetch error for {url}: {exc}")
             continue
 
     return lockin_map
@@ -325,14 +359,11 @@ def fetch_new_mainboard_ipos_after_seed(end_dt):
     ]
     extra = []
     seen = set()
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
-    }
+    session = create_chittorgarh_session()
 
     for url in urls:
         try:
-            resp = requests.get(url, headers=headers, timeout=20)
+            resp = session.get(url, timeout=20)
             if resp.status_code != 200:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
