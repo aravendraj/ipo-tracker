@@ -22,7 +22,7 @@ MAINBOARD_TAB_NAME = "Mainboard_IPOs"
 START_DATE_STR = "2026-07-01"
 DATE_FORMAT = "%d-%b-%Y"
 
-# Verified Mainboard IPOs listed from 01-Jul-2026 onward (from IPOMatrix 2026 report)
+# Format: (Company Name, Listing Date, Issue Price, BSE Code, NSE Symbol)
 SEED_MAINBOARD_IPOS = [
     ("Foodlink F&B Holdings (India) Ltd.", "03-Dec-2026", None, "545032", ""),
     ("Mahanadi Coalfields Ltd.", "27-Nov-2026", 136.0, "545032", "MAHACOAL"),
@@ -185,6 +185,88 @@ def parse_flexible_date(val):
         except Exception:
             continue
     return pd.to_datetime(s_clean, errors="coerce")
+
+
+def _match_chittorgarh_record(nk, q_tokens, lockin_map):
+    if nk in lockin_map:
+        return lockin_map[nk]
+    for key, val in lockin_map.items():
+        if len(nk) >= 7 and (nk in key or key in nk):
+            return val
+        e_tokens = val.get("tokens") or set()
+        if q_tokens and e_tokens and len(q_tokens) >= 2 and q_tokens.issubset(e_tokens):
+            return val
+    return None
+
+
+def fetch_chittorgarh_anchor_lockins():
+    """
+    Fetches anchor investor lock-in expiry dates directly from Chittorgarh's
+    Mainboard anchor lock-in report pages without calculating fallback dates.
+    """
+    urls = [
+        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/",
+        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry-in-next-30-days/181/mainboard/",
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    }
+    lockin_map = {}
+
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=headers, timeout=20)
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for table in soup.find_all("table"):
+                th_cells = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
+                idx_30 = next((i for i, h in enumerate(th_cells) if "30" in h and ("lock" in h or "expir" in h)), None)
+                idx_90 = next((i for i, h in enumerate(th_cells) if "90" in h and ("lock" in h or "expir" in h)), None)
+                idx_exp = next((i for i, h in enumerate(th_cells) if "expir" in h), None)
+
+                for tr in table.find_all("tr")[1:]:
+                    cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                    if not cols:
+                        continue
+                    company = re.sub(r"\s+IPO\s*$", "", cols[0], flags=re.IGNORECASE).strip()
+                    nk = normalize_company_name(company)
+                    if not nk:
+                        continue
+
+                    d30 = parse_flexible_date(cols[idx_30]) if (idx_30 is not None and idx_30 < len(cols)) else pd.NaT
+                    d90 = parse_flexible_date(cols[idx_90]) if (idx_90 is not None and idx_90 < len(cols)) else pd.NaT
+
+                    if pd.isna(d30) and pd.isna(d90):
+                        parsed_dates = []
+                        for i, c in enumerate(cols[1:], start=1):
+                            dt_val = parse_flexible_date(c)
+                            if pd.notna(dt_val):
+                                parsed_dates.append((i, dt_val.normalize()))
+                        if idx_exp is not None and idx_exp < len(cols):
+                            exp_dt = parse_flexible_date(cols[idx_exp])
+                            if pd.notna(exp_dt):
+                                d90 = exp_dt.normalize()
+                        elif len(parsed_dates) >= 2:
+                            d30 = parsed_dates[-2][1]
+                            d90 = parsed_dates[-1][1]
+                        elif len(parsed_dates) == 1:
+                            d90 = parsed_dates[0][1]
+
+                    entry = lockin_map.setdefault(nk, {
+                        "lockin_50_dt": pd.NaT,
+                        "lockin_rem_50_dt": pd.NaT,
+                        "tokens": significant_tokens(company),
+                    })
+                    if pd.notna(d30) and pd.isna(entry["lockin_50_dt"]):
+                        entry["lockin_50_dt"] = d30.normalize()
+                    if pd.notna(d90) and pd.isna(entry["lockin_rem_50_dt"]):
+                        entry["lockin_rem_50_dt"] = d90.normalize()
+        except Exception:
+            continue
+
+    return lockin_map
 
 
 def fetch_nse_ipo_metadata(session):
@@ -446,40 +528,38 @@ def fetch_bse_quote_prices(bse_session, scrip_code):
 def match_bse_bhav_entry(company_name, bse_map, bse_code=None):
     if not bse_map:
         return None
+    q = normalize_company_name(company_name)
+    q_tokens = significant_tokens(company_name)
+    if q:
+        if q in bse_map:
+            return bse_map[q]
+        for key, val in bse_map.items():
+            if key.startswith("CODE:"):
+                continue
+            if len(q) >= 7 and (q in key or key in q):
+                return val
+            e_tokens = val.get("tokens") or set()
+            if q_tokens and e_tokens and len(q_tokens) >= 2 and q_tokens.issubset(e_tokens):
+                return val
     if bse_code and f"CODE:{bse_code}" in bse_map:
         return bse_map[f"CODE:{bse_code}"]
-    q = normalize_company_name(company_name)
-    if not q:
-        return None
-    if q in bse_map:
-        return bse_map[q]
-    q_tokens = significant_tokens(company_name)
-    for key, val in bse_map.items():
-        if key.startswith("CODE:"):
-            continue
-        if len(q) >= 7 and (q in key or key in q):
-            return val
-        e_tokens = val.get("tokens") or set()
-        if q_tokens and e_tokens and len(q_tokens) >= 2 and q_tokens.issubset(e_tokens):
-            return val
     return None
 
 
-def compute_anchor_lockin_dates(allotment_dt, listing_dt):
-    if pd.notna(allotment_dt):
-        base_dt = pd.Timestamp(allotment_dt).normalize()
-    else:
-        base_dt = pd.Timestamp(listing_dt).normalize() - timedelta(days=1)
+def get_fetched_anchor_lockin_dates(nk, company_name, chittorgarh_lockins):
+    """
+    Returns fetched lock-in dates from Chittorgarh only; returns "" when not fetched.
+    """
+    matched = _match_chittorgarh_record(nk, significant_tokens(company_name), chittorgarh_lockins)
+    if not matched:
+        return "", ""
 
-    lockin_50_dt = base_dt + timedelta(days=30)
-    lockin_rem_50_dt = base_dt + timedelta(days=90)
-    window_90_end_dt = pd.Timestamp(listing_dt).normalize() + timedelta(days=90)
+    d50 = matched.get("lockin_50_dt")
+    d90 = matched.get("lockin_rem_50_dt")
 
-    return (
-        lockin_50_dt.strftime(DATE_FORMAT),
-        lockin_rem_50_dt.strftime(DATE_FORMAT),
-        window_90_end_dt.strftime(DATE_FORMAT),
-    )
+    lockin_50_str = pd.Timestamp(d50).strftime(DATE_FORMAT) if pd.notna(d50) else ""
+    lockin_rem_50_str = pd.Timestamp(d90).strftime(DATE_FORMAT) if pd.notna(d90) else ""
+    return lockin_50_str, lockin_rem_50_str
 
 
 def calc_pct_change(current_val, base_val):
@@ -495,17 +575,8 @@ def calc_pct_change(current_val, base_val):
         return ""
 
 
-def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
-    """
-    1. Removes existing tables and conditional format rules safely.
-    2. Applies green (> 0) / red (< 0) conditional formatting to:
-       - Column G (index 6): 'Listing Gain %'
-       - Column K (index 10): 'Current Gain %'
-    3. Converts A1:<last_col><last_row> into a native Google Sheets Table.
-    """
+def clear_existing_tables_and_rules(spreadsheet, worksheet):
     sheet_id = worksheet.id
-    end_row_index = max(num_rows + 1, 2)
-
     meta = spreadsheet.fetch_sheet_metadata({"includeGridData": False})
     table_delete_requests = []
     existing_rule_count = 0
@@ -519,6 +590,37 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
                     table_delete_requests.append({"deleteTable": {"tableId": tbl_id}})
             existing_rule_count = len(sh.get("conditionalFormats", []))
             break
+
+    if table_delete_requests:
+        try:
+            spreadsheet.batch_update({"requests": table_delete_requests})
+        except Exception:
+            pass
+
+    for idx in range(existing_rule_count - 1, -1, -1):
+        try:
+            spreadsheet.batch_update({
+                "requests": [{
+                    "deleteConditionalFormatRule": {
+                        "sheetId": sheet_id,
+                        "index": idx,
+                    }
+                }]
+            })
+        except Exception:
+            pass
+
+
+def apply_formatting_and_table(spreadsheet, worksheet, headers, num_rows, num_cols):
+    """
+    1. Applies green (> 0) / red (< 0) conditional formatting to:
+       - Column G (index 6): 'Listing Gain %'
+       - Column K (index 10): 'Current Gain %'
+    2. Converts A1:<last_col><last_row> into a native Google Sheets Table
+       with explicit column headers.
+    """
+    sheet_id = worksheet.id
+    end_row_index = max(num_rows + 1, 2)
 
     pos_format = {
         "backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.87},
@@ -578,6 +680,11 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
         })
         rule_idx += 1
 
+    column_props = [
+        {"columnIndex": i, "columnName": str(col_name)}
+        for i, col_name in enumerate(headers)
+    ]
+
     table_request = {
         "addTable": {
             "table": {
@@ -589,6 +696,7 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
                     "startColumnIndex": 0,
                     "endColumnIndex": num_cols,
                 },
+                "columnProperties": column_props,
                 "rowsProperties": {
                     "headerColorStyle": {
                         "rgbColor": {"red": 0.11, "green": 0.27, "blue": 0.49}
@@ -604,23 +712,10 @@ def apply_formatting_and_table(spreadsheet, worksheet, num_rows, num_cols):
         }
     }
 
-    for idx in range(existing_rule_count - 1, -1, -1):
-        try:
-            spreadsheet.batch_update({
-                "requests": [{
-                    "deleteConditionalFormatRule": {
-                        "sheetId": sheet_id,
-                        "index": idx,
-                    }
-                }]
-            })
-        except Exception:
-            pass
-
     try:
-        spreadsheet.batch_update({"requests": table_delete_requests + gain_rules + [table_request]})
+        spreadsheet.batch_update({"requests": gain_rules + [table_request]})
     except Exception:
-        spreadsheet.batch_update({"requests": table_delete_requests + gain_rules})
+        spreadsheet.batch_update({"requests": gain_rules})
 
 
 def write_df_to_tab(spreadsheet, tab_name, df):
@@ -630,11 +725,15 @@ def write_df_to_tab(spreadsheet, tab_name, df):
         worksheet = spreadsheet.add_worksheet(title=tab_name, rows="500", cols="20")
 
     clean_df = df.fillna("")
-    rows_to_write = [clean_df.columns.tolist()] + clean_df.values.tolist()
+    headers = clean_df.columns.tolist()
+    rows_to_write = [headers] + clean_df.values.tolist()
+
+    # Delete any existing Table/rules BEFORE clearing or writing cells
+    clear_existing_tables_and_rules(spreadsheet, worksheet)
 
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows_to_write, value_input_option="RAW")
-    apply_formatting_and_table(spreadsheet, worksheet, len(clean_df), len(clean_df.columns))
+    apply_formatting_and_table(spreadsheet, worksheet, headers, len(clean_df), len(headers))
 
 
 def main():
@@ -645,13 +744,20 @@ def main():
     bse_session = create_bse_session()
 
     meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
+    chittorgarh_lockins = fetch_chittorgarh_anchor_lockins()
     extra_ipos = fetch_new_mainboard_ipos_after_seed(end_dt)
 
     all_ipo_items = list(SEED_MAINBOARD_IPOS) + extra_ipos
     seen = set()
     ipo_list = []
 
-    for cname, list_str, seed_price, bse_code, nse_sym in all_ipo_items:
+    for row_item in all_ipo_items:
+        cname = row_item[0]
+        list_str = row_item[1]
+        seed_price = row_item[2] if len(row_item) > 2 else None
+        bse_code = row_item[3] if len(row_item) > 3 else ""
+        nse_sym = row_item[4] if len(row_item) > 4 else ""
+
         list_dt = parse_flexible_date(list_str)
         if pd.isna(list_dt) or not (start_dt <= list_dt <= end_dt):
             continue
@@ -685,16 +791,11 @@ def main():
         bse_code = item["bse_code"]
 
         ipo_price = item["seed_price"]
-        allotment_dt = pd.NaT
 
-        if nse_sym and nse_sym in meta_by_sym:
-            if ipo_price is None:
-                ipo_price = meta_by_sym[nse_sym]["issue_price"]
-            allotment_dt = meta_by_sym[nse_sym]["allotment_dt"]
-        if pd.isna(allotment_dt) and nk in meta_by_name:
-            if ipo_price is None:
-                ipo_price = meta_by_name[nk]["issue_price"]
-            allotment_dt = meta_by_name[nk]["allotment_dt"]
+        if nse_sym and nse_sym in meta_by_sym and ipo_price is None:
+            ipo_price = meta_by_sym[nse_sym]["issue_price"]
+        if nk in meta_by_name and ipo_price is None:
+            ipo_price = meta_by_name[nk]["issue_price"]
 
         iso_date_key = listing_dt.strftime("%Y-%m-%d")
         if iso_date_key not in nse_listing_cache:
@@ -768,7 +869,9 @@ def main():
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
-        anchor_50_end, anchor_rem_50_end, window_90_end = compute_anchor_lockin_dates(allotment_dt, listing_dt)
+        anchor_50_end, anchor_rem_50_end = get_fetched_anchor_lockin_dates(
+            nk, cname, chittorgarh_lockins
+        )
 
         output_rows.append({
             "_sort_dt": listing_dt,
@@ -785,7 +888,6 @@ def main():
             "Current Gain %": current_gain_pct,
             "Anchor 50% Lock-in End Date": anchor_50_end,
             "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
-            "90-Day Window End Date": window_90_end,
         })
 
     columns = [
@@ -802,7 +904,6 @@ def main():
         "Current Gain %",
         "Anchor 50% Lock-in End Date",
         "Anchor Remaining 50% Lock-in End Date",
-        "90-Day Window End Date",
     ]
 
     df_main = pd.DataFrame(output_rows)
