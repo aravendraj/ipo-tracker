@@ -209,10 +209,6 @@ def parse_flexible_date(val):
 
 
 def fetch_chittorgarh_156_start_dates():
-    """
-    Attempts to parse any rendered HTML table on Chittorgarh report /156/ for
-    anchor start/allotment dates; returns an empty dict if rendered client-side.
-    """
     urls = [
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/",
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/",
@@ -252,17 +248,13 @@ def fetch_chittorgarh_156_start_dates():
     return start_map
 
 
-def get_fetched_anchor_start_date(nk, nse_sym, meta_by_symbol, meta_by_name, chittorgarh_starts):
-    """
-    Returns a fetched anchor/allotment start date if available from fetched sources;
-    otherwise returns "" (never copies Listing Date).
-    """
+def get_fetched_anchor_start_date(nk, nse_sym, meta_by_sym, meta_by_name, chittorgarh_starts):
     if nk in chittorgarh_starts and chittorgarh_starts[nk]:
         return chittorgarh_starts[nk]
 
     meta_entry = None
-    if nse_sym and nse_sym in meta_by_symbol:
-        meta_entry = meta_by_symbol[nse_sym]
+    if nse_sym and nse_sym in meta_by_sym:
+        meta_entry = meta_by_sym[nse_sym]
     elif nk in meta_by_name:
         meta_entry = meta_by_name[nk]
 
@@ -843,7 +835,7 @@ def main():
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
         anchor_start_date = get_fetched_anchor_start_date(
-            nk, nse_sym, meta_by_symbol, meta_by_name, chittorgarh_starts
+            nk, nse_sym, meta_by_sym, meta_by_name, chittorgarh_starts
         )
 
         output_rows.append({
