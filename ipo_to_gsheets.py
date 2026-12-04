@@ -206,43 +206,6 @@ def parse_flexible_date(val):
     return pd.to_datetime(s_clean, errors="coerce")
 
 
-def _extract_dates_from_text(text):
-    found = []
-    patterns = [
-        r"\b\d{1,2}-[A-Za-z]{3}-\d{4}\b",
-        r"\b\d{1,2}/\d{1,2}/\d{4}\b",
-        r"\b\d{4}-\d{2}-\d{2}\b",
-        r"\b\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\b",
-        r"\b[A-Za-z]{3}\s+\d{1,2},\s+\d{4}\b",
-    ]
-    for pat in patterns:
-        for m in re.findall(pat, text):
-            dt_val = parse_flexible_date(m)
-            if pd.notna(dt_val) and 2024 <= dt_val.year <= 2030:
-                norm_dt = dt_val.normalize()
-                if norm_dt not in found:
-                    found.append(norm_dt)
-    return found
-
-
-def _store_lockin_dates(lockin_map, company, d30, d90):
-    company_clean = re.sub(r"\s+IPO\s*$", "", str(company), flags=re.IGNORECASE).strip()
-    nk = normalize_company_name(company_clean)
-    if not nk or nk in {"company", "total records", "issuer name", "ipo name"}:
-        return
-    if pd.isna(d30) and pd.isna(d90):
-        return
-    entry = lockin_map.setdefault(nk, {
-        "lockin_50_dt": pd.NaT,
-        "lockin_rem_50_dt": pd.NaT,
-        "tokens": significant_tokens(company_clean),
-    })
-    if pd.notna(d30) and pd.isna(entry["lockin_50_dt"]):
-        entry["lockin_50_dt"] = pd.Timestamp(d30).normalize()
-    if pd.notna(d90) and pd.isna(entry["lockin_rem_50_dt"]):
-        entry["lockin_rem_50_dt"] = pd.Timestamp(d90).normalize()
-
-
 def _match_chittorgarh_record(nk, q_tokens, lockin_map):
     if nk in lockin_map:
         return lockin_map[nk]
@@ -255,103 +218,14 @@ def _match_chittorgarh_record(nk, q_tokens, lockin_map):
     return None
 
 
-def inspect_chittorgarh_html(url, html_text, soup):
+def fetch_fetched_anchor_lockins():
     """
-    Prints compact diagnostic clues about where data lives in the returned HTML.
+    Placeholder for any directly fetched external anchor lock-in feed.
+    Chittorgarh's 2026 report pages render via client-side Next.js chunks without
+    static HTML tables on initial request, so this returns an empty map rather
+    than guessing or calculating dates.
     """
-    raw = html_text or ""
-    body_text = soup.body.get_text(" ", strip=True) if soup.body else ""
-    keywords = ["Foodlink", "Mahanadi", "Crystal Crop", "Jio Platforms", "30 Days", "90 Days", "Lock-in"]
-    hits = [kw for kw in keywords if re.search(re.escape(kw), raw, re.I)]
-    script_tags = soup.find_all("script")
-    interesting_scripts = []
-    for idx, sc in enumerate(script_tags):
-        stxt = sc.string or sc.get_text() or ""
-        if any(k in stxt.lower() for k in ["lock", "anchor", "mahanadi", "foodlink", "next_data", "api/", "report"]):
-            interesting_scripts.append((idx, sc.get("id") or sc.get("type") or "inline", stxt[:300].replace("\n", " ")))
-    print(f"  [HTML Inspect] keywords_in_raw={hits}, total_scripts={len(script_tags)}, body_len={len(body_text)}")
-    print(f"  [Body Snippet] {body_text[:450]}")
-    for idx, sid, snippet in interesting_scripts[:3]:
-        print(f"  [Script #{idx} ({sid})] {snippet}")
-
-
-def fetch_chittorgarh_anchor_lockins():
-    """
-    Fetches anchor investor lock-in expiry dates directly from Chittorgarh's
-    Mainboard anchor lock-in report pages without calculating fallback dates.
-    """
-    urls = [
-        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/?year=2026",
-        "https://www.chittorgarh.com/report/mainboard-ipos-anchor-investors/163/mainboard/?year=2026",
-        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/",
-        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry-in-next-30-days/181/mainboard/",
-    ]
-    session = create_chittorgarh_session()
-    lockin_map = {}
-
-    for i_url, url in enumerate(urls):
-        try:
-            resp = session.get(url, timeout=25)
-            soup = BeautifulSoup(resp.text, "html.parser")
-            tables = soup.find_all("table")
-            title_txt = soup.title.get_text(" ", strip=True) if soup.title else ""
-            print(
-                f"Chittorgarh URL {url} -> status={resp.status_code}, len={len(resp.text)}, "
-                f"tables={len(tables)}, title='{title_txt[:60]}'"
-            )
-            if i_url == 0:
-                inspect_chittorgarh_html(url, resp.text, soup)
-            if resp.status_code != 200:
-                continue
-
-            if tables:
-                for table in tables:
-                    header_cells = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
-                    if not header_cells:
-                        first_tr = table.find("tr")
-                        if first_tr:
-                            header_cells = [c.get_text(" ", strip=True).lower() for c in first_tr.find_all(["th", "td"])]
-
-                    cat_idx = next((i for i, h in enumerate(header_cells) if "type" in h or "category" in h or "segment" in h), None)
-                    idx_30 = next((i for i, h in enumerate(header_cells) if "30" in h and ("lock" in h or "expir" in h or "date" in h)), None)
-                    idx_90 = next((i for i, h in enumerate(header_cells) if "90" in h and ("lock" in h or "expir" in h or "date" in h)), None)
-                    idx_exp = next((i for i, h in enumerate(header_cells) if "expir" in h), None)
-
-                    tbody = table.find("tbody")
-                    rows = tbody.find_all("tr") if tbody else table.find_all("tr")[1:]
-
-                    for tr in rows:
-                        cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-                        if len(cols) < 2:
-                            continue
-                        if cat_idx is not None and cat_idx < len(cols) and "sme" in cols[cat_idx].lower():
-                            continue
-
-                        d30 = parse_flexible_date(cols[idx_30]) if (idx_30 is not None and idx_30 < len(cols)) else pd.NaT
-                        d90 = parse_flexible_date(cols[idx_90]) if (idx_90 is not None and idx_90 < len(cols)) else pd.NaT
-
-                        if pd.isna(d30) and pd.isna(d90):
-                            parsed_dates = []
-                            for i, c in enumerate(cols[1:], start=1):
-                                dt_val = parse_flexible_date(c)
-                                if pd.notna(dt_val):
-                                    parsed_dates.append((i, dt_val.normalize()))
-                            if idx_exp is not None and idx_exp < len(cols):
-                                exp_dt = parse_flexible_date(cols[idx_exp])
-                                if pd.notna(exp_dt):
-                                    d90 = exp_dt.normalize()
-                            elif len(parsed_dates) >= 2:
-                                d30 = parsed_dates[-2][1]
-                                d90 = parsed_dates[-1][1]
-                            elif len(parsed_dates) == 1:
-                                d90 = parsed_dates[0][1]
-
-                        _store_lockin_dates(lockin_map, cols[0], d30, d90)
-        except Exception as exc:
-            print(f"Chittorgarh fetch error for {url}: {exc}")
-            continue
-
-    return lockin_map
+    return {}
 
 
 def fetch_nse_ipo_metadata(session):
@@ -628,11 +502,11 @@ def match_bse_bhav_entry(company_name, bse_map, bse_code=None):
     return None
 
 
-def get_fetched_anchor_lockin_dates(nk, company_name, chittorgarh_lockins):
+def get_fetched_anchor_lockin_dates(nk, company_name, fetched_lockins):
     """
-    Returns fetched lock-in dates from Chittorgarh only; returns "" when not fetched.
+    Returns fetched lock-in dates only; returns "" when not fetched.
     """
-    matched = _match_chittorgarh_record(nk, significant_tokens(company_name), chittorgarh_lockins)
+    matched = _match_chittorgarh_record(nk, significant_tokens(company_name), fetched_lockins)
     if not matched:
         return "", ""
 
@@ -826,10 +700,7 @@ def main():
     bse_session = create_bse_session()
 
     meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
-    chittorgarh_lockins = fetch_chittorgarh_anchor_lockins()
-    print(f"Chittorgarh anchor lock-in entries fetched: {len(chittorgarh_lockins)}")
-    for sample_key, sample_val in list(chittorgarh_lockins.items())[:5]:
-        print("  Sample:", sample_key, sample_val.get("lockin_50_dt"), sample_val.get("lockin_rem_50_dt"))
+    fetched_lockins = fetch_fetched_anchor_lockins()
     extra_ipos = fetch_new_mainboard_ipos_after_seed(end_dt)
 
     all_ipo_items = list(SEED_MAINBOARD_IPOS) + extra_ipos
@@ -955,7 +826,7 @@ def main():
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
         anchor_50_end, anchor_rem_50_end = get_fetched_anchor_lockin_dates(
-            nk, cname, chittorgarh_lockins
+            nk, cname, fetched_lockins
         )
 
         output_rows.append({
