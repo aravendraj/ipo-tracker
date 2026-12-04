@@ -747,7 +747,7 @@ def main():
     chittorgarh_lockins = fetch_chittorgarh_anchor_lockins()
     print(f"Chittorgarh anchor lock-in entries fetched: {len(chittorgarh_lockins)}")
     for sample_key, sample_val in list(chittorgarh_lockins.items())[:5]:
-    print("  Sample:", sample_key, sample_val.get("lockin_50_dt"), sample_val.get("lockin_rem_50_dt"))
+        print("  Sample:", sample_key, sample_val.get("lockin_50_dt"), sample_val.get("lockin_rem_50_dt"))
     extra_ipos = fetch_new_mainboard_ipos_after_seed(end_dt)
 
     all_ipo_items = list(SEED_MAINBOARD_IPOS) + extra_ipos
