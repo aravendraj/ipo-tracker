@@ -255,22 +255,41 @@ def _match_chittorgarh_record(nk, q_tokens, lockin_map):
     return None
 
 
+def inspect_chittorgarh_html(url, html_text, soup):
+    """
+    Prints compact diagnostic clues about where data lives in the returned HTML.
+    """
+    raw = html_text or ""
+    body_text = soup.body.get_text(" ", strip=True) if soup.body else ""
+    keywords = ["Foodlink", "Mahanadi", "Crystal Crop", "Jio Platforms", "30 Days", "90 Days", "Lock-in"]
+    hits = [kw for kw in keywords if re.search(re.escape(kw), raw, re.I)]
+    script_tags = soup.find_all("script")
+    interesting_scripts = []
+    for idx, sc in enumerate(script_tags):
+        stxt = sc.string or sc.get_text() or ""
+        if any(k in stxt.lower() for k in ["lock", "anchor", "mahanadi", "foodlink", "next_data", "api/", "report"]):
+            interesting_scripts.append((idx, sc.get("id") or sc.get("type") or "inline", stxt[:300].replace("\n", " ")))
+    print(f"  [HTML Inspect] keywords_in_raw={hits}, total_scripts={len(script_tags)}, body_len={len(body_text)}")
+    print(f"  [Body Snippet] {body_text[:450]}")
+    for idx, sid, snippet in interesting_scripts[:3]:
+        print(f"  [Script #{idx} ({sid})] {snippet}")
+
+
 def fetch_chittorgarh_anchor_lockins():
     """
     Fetches anchor investor lock-in expiry dates directly from Chittorgarh's
     Mainboard anchor lock-in report pages without calculating fallback dates.
-    Supports both standard <table> elements and non-table row/container layouts.
     """
     urls = [
-        "https://www.chittorgarh.com/report/mainboard-ipos-anchor-investors/163/mainboard/?year=2026",
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/?year=2026",
+        "https://www.chittorgarh.com/report/mainboard-ipos-anchor-investors/163/mainboard/?year=2026",
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/",
         "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry-in-next-30-days/181/mainboard/",
     ]
     session = create_chittorgarh_session()
     lockin_map = {}
 
-    for url in urls:
+    for i_url, url in enumerate(urls):
         try:
             resp = session.get(url, timeout=25)
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -280,6 +299,8 @@ def fetch_chittorgarh_anchor_lockins():
                 f"Chittorgarh URL {url} -> status={resp.status_code}, len={len(resp.text)}, "
                 f"tables={len(tables)}, title='{title_txt[:60]}'"
             )
+            if i_url == 0:
+                inspect_chittorgarh_html(url, resp.text, soup)
             if resp.status_code != 200:
                 continue
 
@@ -326,32 +347,6 @@ def fetch_chittorgarh_anchor_lockins():
                                 d90 = parsed_dates[0][1]
 
                         _store_lockin_dates(lockin_map, cols[0], d30, d90)
-            else:
-                # Fallback parser when pages render rows/cards via div/li/tr containers
-                candidate_containers = soup.find_all(
-                    ["tr", "li", "article", "div"],
-                    attrs={"class": re.compile(r"(row|item|card|record|report|ipo|anchor|lock)", re.I)},
-                )
-                for el in candidate_containers:
-                    txt = el.get_text(" | ", strip=True)
-                    if not txt or len(txt) > 500 or "sme" in txt.lower():
-                        continue
-                    dates_found = _extract_dates_from_text(txt)
-                    if not dates_found:
-                        continue
-                    link = el.find("a")
-                    comp_candidate = ""
-                    if link and len(link.get_text(" ", strip=True)) >= 3:
-                        comp_candidate = link.get_text(" ", strip=True)
-                    else:
-                        parts = [p.strip() for p in re.split(r"\s*\|\s*", txt) if p.strip()]
-                        if parts:
-                            comp_candidate = re.sub(r"\b\d{1,2}[-/][A-Za-z0-9]{2,3}[-/]\d{2,4}\b", "", parts[0]).strip()
-                    if not comp_candidate:
-                        continue
-                    d30 = dates_found[0] if len(dates_found) >= 1 else pd.NaT
-                    d90 = dates_found[1] if len(dates_found) >= 2 else pd.NaT
-                    _store_lockin_dates(lockin_map, comp_candidate, d30, d90)
         except Exception as exc:
             print(f"Chittorgarh fetch error for {url}: {exc}")
             continue
