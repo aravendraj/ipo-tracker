@@ -206,6 +206,43 @@ def parse_flexible_date(val):
     return pd.to_datetime(s_clean, errors="coerce")
 
 
+def _extract_dates_from_text(text):
+    found = []
+    patterns = [
+        r"\b\d{1,2}-[A-Za-z]{3}-\d{4}\b",
+        r"\b\d{1,2}/\d{1,2}/\d{4}\b",
+        r"\b\d{4}-\d{2}-\d{2}\b",
+        r"\b\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\b",
+        r"\b[A-Za-z]{3}\s+\d{1,2},\s+\d{4}\b",
+    ]
+    for pat in patterns:
+        for m in re.findall(pat, text):
+            dt_val = parse_flexible_date(m)
+            if pd.notna(dt_val) and 2024 <= dt_val.year <= 2030:
+                norm_dt = dt_val.normalize()
+                if norm_dt not in found:
+                    found.append(norm_dt)
+    return found
+
+
+def _store_lockin_dates(lockin_map, company, d30, d90):
+    company_clean = re.sub(r"\s+IPO\s*$", "", str(company), flags=re.IGNORECASE).strip()
+    nk = normalize_company_name(company_clean)
+    if not nk or nk in {"company", "total records", "issuer name", "ipo name"}:
+        return
+    if pd.isna(d30) and pd.isna(d90):
+        return
+    entry = lockin_map.setdefault(nk, {
+        "lockin_50_dt": pd.NaT,
+        "lockin_rem_50_dt": pd.NaT,
+        "tokens": significant_tokens(company_clean),
+    })
+    if pd.notna(d30) and pd.isna(entry["lockin_50_dt"]):
+        entry["lockin_50_dt"] = pd.Timestamp(d30).normalize()
+    if pd.notna(d90) and pd.isna(entry["lockin_rem_50_dt"]):
+        entry["lockin_rem_50_dt"] = pd.Timestamp(d90).normalize()
+
+
 def _match_chittorgarh_record(nk, q_tokens, lockin_map):
     if nk in lockin_map:
         return lockin_map[nk]
@@ -222,6 +259,7 @@ def fetch_chittorgarh_anchor_lockins():
     """
     Fetches anchor investor lock-in expiry dates directly from Chittorgarh's
     Mainboard anchor lock-in report pages without calculating fallback dates.
+    Supports both standard <table> elements and non-table row/container layouts.
     """
     urls = [
         "https://www.chittorgarh.com/report/mainboard-ipos-anchor-investors/163/mainboard/?year=2026",
@@ -238,72 +276,82 @@ def fetch_chittorgarh_anchor_lockins():
             soup = BeautifulSoup(resp.text, "html.parser")
             tables = soup.find_all("table")
             title_txt = soup.title.get_text(" ", strip=True) if soup.title else ""
-            script_srcs = [
-                s.get("src") for s in soup.find_all("script")
-                if s.get("src") and ("chittorgarh" in s.get("src") or "report" in s.get("src") or "anchor" in s.get("src") or "table" in s.get("src"))
-            ]
             print(
                 f"Chittorgarh URL {url} -> status={resp.status_code}, len={len(resp.text)}, "
-                f"tables={len(tables)}, title='{title_txt[:60]}', scripts={script_srcs[:3]}"
+                f"tables={len(tables)}, title='{title_txt[:60]}'"
             )
-            if resp.status_code != 200 or not tables:
+            if resp.status_code != 200:
                 continue
 
-            for table in tables:
-                header_cells = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
-                if not header_cells:
-                    first_tr = table.find("tr")
-                    if first_tr:
-                        header_cells = [c.get_text(" ", strip=True).lower() for c in first_tr.find_all(["th", "td"])]
+            if tables:
+                for table in tables:
+                    header_cells = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
+                    if not header_cells:
+                        first_tr = table.find("tr")
+                        if first_tr:
+                            header_cells = [c.get_text(" ", strip=True).lower() for c in first_tr.find_all(["th", "td"])]
 
-                cat_idx = next((i for i, h in enumerate(header_cells) if "type" in h or "category" in h or "segment" in h), None)
-                idx_30 = next((i for i, h in enumerate(header_cells) if "30" in h and ("lock" in h or "expir" in h or "date" in h)), None)
-                idx_90 = next((i for i, h in enumerate(header_cells) if "90" in h and ("lock" in h or "expir" in h or "date" in h)), None)
-                idx_exp = next((i for i, h in enumerate(header_cells) if "expir" in h), None)
+                    cat_idx = next((i for i, h in enumerate(header_cells) if "type" in h or "category" in h or "segment" in h), None)
+                    idx_30 = next((i for i, h in enumerate(header_cells) if "30" in h and ("lock" in h or "expir" in h or "date" in h)), None)
+                    idx_90 = next((i for i, h in enumerate(header_cells) if "90" in h and ("lock" in h or "expir" in h or "date" in h)), None)
+                    idx_exp = next((i for i, h in enumerate(header_cells) if "expir" in h), None)
 
-                tbody = table.find("tbody")
-                rows = tbody.find_all("tr") if tbody else table.find_all("tr")[1:]
+                    tbody = table.find("tbody")
+                    rows = tbody.find_all("tr") if tbody else table.find_all("tr")[1:]
 
-                for tr in rows:
-                    cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-                    if len(cols) < 2:
+                    for tr in rows:
+                        cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                        if len(cols) < 2:
+                            continue
+                        if cat_idx is not None and cat_idx < len(cols) and "sme" in cols[cat_idx].lower():
+                            continue
+
+                        d30 = parse_flexible_date(cols[idx_30]) if (idx_30 is not None and idx_30 < len(cols)) else pd.NaT
+                        d90 = parse_flexible_date(cols[idx_90]) if (idx_90 is not None and idx_90 < len(cols)) else pd.NaT
+
+                        if pd.isna(d30) and pd.isna(d90):
+                            parsed_dates = []
+                            for i, c in enumerate(cols[1:], start=1):
+                                dt_val = parse_flexible_date(c)
+                                if pd.notna(dt_val):
+                                    parsed_dates.append((i, dt_val.normalize()))
+                            if idx_exp is not None and idx_exp < len(cols):
+                                exp_dt = parse_flexible_date(cols[idx_exp])
+                                if pd.notna(exp_dt):
+                                    d90 = exp_dt.normalize()
+                            elif len(parsed_dates) >= 2:
+                                d30 = parsed_dates[-2][1]
+                                d90 = parsed_dates[-1][1]
+                            elif len(parsed_dates) == 1:
+                                d90 = parsed_dates[0][1]
+
+                        _store_lockin_dates(lockin_map, cols[0], d30, d90)
+            else:
+                # Fallback parser when pages render rows/cards via div/li/tr containers
+                candidate_containers = soup.find_all(
+                    ["tr", "li", "article", "div"],
+                    attrs={"class": re.compile(r"(row|item|card|record|report|ipo|anchor|lock)", re.I)},
+                )
+                for el in candidate_containers:
+                    txt = el.get_text(" | ", strip=True)
+                    if not txt or len(txt) > 500 or "sme" in txt.lower():
                         continue
-                    if cat_idx is not None and cat_idx < len(cols) and "sme" in cols[cat_idx].lower():
+                    dates_found = _extract_dates_from_text(txt)
+                    if not dates_found:
                         continue
-
-                    company = re.sub(r"\s+IPO\s*$", "", cols[0], flags=re.IGNORECASE).strip()
-                    nk = normalize_company_name(company)
-                    if not nk or nk in {"company", "total records"}:
+                    link = el.find("a")
+                    comp_candidate = ""
+                    if link and len(link.get_text(" ", strip=True)) >= 3:
+                        comp_candidate = link.get_text(" ", strip=True)
+                    else:
+                        parts = [p.strip() for p in re.split(r"\s*\|\s*", txt) if p.strip()]
+                        if parts:
+                            comp_candidate = re.sub(r"\b\d{1,2}[-/][A-Za-z0-9]{2,3}[-/]\d{2,4}\b", "", parts[0]).strip()
+                    if not comp_candidate:
                         continue
-
-                    d30 = parse_flexible_date(cols[idx_30]) if (idx_30 is not None and idx_30 < len(cols)) else pd.NaT
-                    d90 = parse_flexible_date(cols[idx_90]) if (idx_90 is not None and idx_90 < len(cols)) else pd.NaT
-
-                    if pd.isna(d30) and pd.isna(d90):
-                        parsed_dates = []
-                        for i, c in enumerate(cols[1:], start=1):
-                            dt_val = parse_flexible_date(c)
-                            if pd.notna(dt_val):
-                                parsed_dates.append((i, dt_val.normalize()))
-                        if idx_exp is not None and idx_exp < len(cols):
-                            exp_dt = parse_flexible_date(cols[idx_exp])
-                            if pd.notna(exp_dt):
-                                d90 = exp_dt.normalize()
-                        elif len(parsed_dates) >= 2:
-                            d30 = parsed_dates[-2][1]
-                            d90 = parsed_dates[-1][1]
-                        elif len(parsed_dates) == 1:
-                            d90 = parsed_dates[0][1]
-
-                    entry = lockin_map.setdefault(nk, {
-                        "lockin_50_dt": pd.NaT,
-                        "lockin_rem_50_dt": pd.NaT,
-                        "tokens": significant_tokens(company),
-                    })
-                    if pd.notna(d30) and pd.isna(entry["lockin_50_dt"]):
-                        entry["lockin_50_dt"] = d30.normalize()
-                    if pd.notna(d90) and pd.isna(entry["lockin_rem_50_dt"]):
-                        entry["lockin_rem_50_dt"] = d90.normalize()
+                    d30 = dates_found[0] if len(dates_found) >= 1 else pd.NaT
+                    d90 = dates_found[1] if len(dates_found) >= 2 else pd.NaT
+                    _store_lockin_dates(lockin_map, comp_candidate, d30, d90)
         except Exception as exc:
             print(f"Chittorgarh fetch error for {url}: {exc}")
             continue
