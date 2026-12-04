@@ -237,7 +237,15 @@ def fetch_chittorgarh_anchor_lockins():
             resp = session.get(url, timeout=25)
             soup = BeautifulSoup(resp.text, "html.parser")
             tables = soup.find_all("table")
-            print(f"Chittorgarh URL {url} -> status={resp.status_code}, tables={len(tables)}")
+            title_txt = soup.title.get_text(" ", strip=True) if soup.title else ""
+            script_srcs = [
+                s.get("src") for s in soup.find_all("script")
+                if s.get("src") and ("chittorgarh" in s.get("src") or "report" in s.get("src") or "anchor" in s.get("src") or "table" in s.get("src"))
+            ]
+            print(
+                f"Chittorgarh URL {url} -> status={resp.status_code}, len={len(resp.text)}, "
+                f"tables={len(tables)}, title='{title_txt[:60]}', scripts={script_srcs[:3]}"
+            )
             if resp.status_code != 200 or not tables:
                 continue
 
