@@ -145,7 +145,7 @@ WEB_HEADERS = {
     "User-Agent": DEFAULT_UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
-    "Referer": "https://www.chittorgarh.com/",
+    "Referer": "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/",
     "Connection": "keep-alive",
 }
 
@@ -174,7 +174,7 @@ def create_chittorgarh_session():
     session = requests.Session()
     session.headers.update(WEB_HEADERS)
     try:
-        session.get("https://www.chittorgarh.com/", timeout=20)
+        session.get("https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/", timeout=20)
     except Exception:
         pass
     return session
@@ -208,15 +208,68 @@ def parse_flexible_date(val):
     return pd.to_datetime(s_clean, errors="coerce")
 
 
-def get_anchor_lockin_schedule(listing_dt):
-    if pd.isna(listing_dt):
-        return "", "", "", ""
-    base = pd.Timestamp(listing_dt).normalize()
-    lockin_start = base.strftime(DATE_FORMAT)
-    d_30 = (base + timedelta(days=29)).strftime(DATE_FORMAT)
-    d_60 = (base + timedelta(days=89)).strftime(DATE_FORMAT)
-    d_90 = (base + timedelta(days=90)).strftime(DATE_FORMAT)
-    return lockin_start, d_30, d_60, d_90
+def fetch_chittorgarh_156_start_dates():
+    """
+    Attempts to parse any rendered HTML table on Chittorgarh report /156/ for
+    anchor start/allotment dates; returns an empty dict if rendered client-side.
+    """
+    urls = [
+        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/",
+        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/",
+        "https://www.chittorgarh.com/report/anchor-investors-lock-in-expiry/156/mainboard/?year=2026",
+    ]
+    session = create_chittorgarh_session()
+    start_map = {}
+
+    for url in urls:
+        try:
+            resp = session.get(url, timeout=20)
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for table in soup.find_all("table"):
+                headers = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
+                start_idx = next(
+                    (i for i, h in enumerate(headers) if "start" in h or "allot" in h or "anchor date" in h),
+                    None,
+                )
+                if start_idx is None:
+                    continue
+                tbody = table.find("tbody")
+                rows = tbody.find_all("tr") if tbody else table.find_all("tr")[1:]
+                for tr in rows:
+                    cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                    if len(cols) <= start_idx:
+                        continue
+                    cname = re.sub(r"\s+IPO\s*$", "", cols[0], flags=re.IGNORECASE).strip()
+                    nk = normalize_company_name(cname)
+                    sdt = parse_flexible_date(cols[start_idx])
+                    if nk and pd.notna(sdt):
+                        start_map[nk] = sdt.normalize().strftime(DATE_FORMAT)
+        except Exception:
+            continue
+
+    return start_map
+
+
+def get_fetched_anchor_start_date(nk, nse_sym, meta_by_symbol, meta_by_name, chittorgarh_starts):
+    """
+    Returns a fetched anchor/allotment start date if available from fetched sources;
+    otherwise returns "" (never copies Listing Date).
+    """
+    if nk in chittorgarh_starts and chittorgarh_starts[nk]:
+        return chittorgarh_starts[nk]
+
+    meta_entry = None
+    if nse_sym and nse_sym in meta_by_symbol:
+        meta_entry = meta_by_symbol[nse_sym]
+    elif nk in meta_by_name:
+        meta_entry = meta_by_name[nk]
+
+    if meta_entry and pd.notna(meta_entry.get("allotment_dt")):
+        return pd.Timestamp(meta_entry["allotment_dt"]).normalize().strftime(DATE_FORMAT)
+
+    return ""
 
 
 def fetch_nse_ipo_metadata(session):
@@ -664,6 +717,7 @@ def main():
     bse_session = create_bse_session()
 
     meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
+    chittorgarh_starts = fetch_chittorgarh_156_start_dates()
     extra_ipos = fetch_new_mainboard_ipos_after_seed(end_dt)
 
     all_ipo_items = list(SEED_MAINBOARD_IPOS) + extra_ipos
@@ -788,7 +842,9 @@ def main():
         listing_gain_pct = calc_pct_change(close_p, ipo_val)
         today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
         current_gain_pct = calc_pct_change(today_close, ipo_val)
-        lockin_start, anchor_50_end, anchor_rem_50_end, window_90_end = get_anchor_lockin_schedule(listing_dt)
+        anchor_start_date = get_fetched_anchor_start_date(
+            nk, nse_sym, meta_by_symbol, meta_by_name, chittorgarh_starts
+        )
 
         output_rows.append({
             "_sort_dt": listing_dt,
@@ -803,10 +859,7 @@ def main():
             "Yesterday's Close": yesterday_close,
             "Today vs Yesterday %": today_vs_prev_pct,
             "Current Gain %": current_gain_pct,
-            "Anchor Lock-in Start Date": lockin_start,
-            "Anchor 50% Lock-in End Date": anchor_50_end,
-            "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
-            "90-Day Window End Date": window_90_end,
+            "Anchor Lock-in Start Date": anchor_start_date,
         })
 
     columns = [
@@ -822,9 +875,6 @@ def main():
         "Today vs Yesterday %",
         "Current Gain %",
         "Anchor Lock-in Start Date",
-        "Anchor 50% Lock-in End Date",
-        "Anchor Remaining 50% Lock-in End Date",
-        "90-Day Window End Date",
     ]
 
     df_main = pd.DataFrame(output_rows)
