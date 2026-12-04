@@ -121,18 +121,741 @@ STOP_WORDS = {
     "holdings", "ventures", "group",
 }
 
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
 NSE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "User-Agent": DEFAULT_UA,
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://www.nseindia.com/",
 }
 
 BSE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "User-Agent": DEFAULT_UA,
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "Origin": "https://www.bseindia.com",
-    "Referer
+    "Referer": "https://www.bseindia.com/",
+}
+
+WEB_HEADERS = {
+    "User-Agent": DEFAULT_UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+    "Referer": "https://www.chittorgarh.com/",
+    "Connection": "keep-alive",
+}
+
+
+def create_nse_session():
+    session = requests.Session()
+    session.headers.update(NSE_HEADERS)
+    try:
+        session.get("https://www.nseindia.com/", timeout=15)
+    except Exception:
+        pass
+    return session
+
+
+def create_bse_session():
+    session = requests.Session()
+    session.headers.update(BSE_HEADERS)
+    try:
+        session.get("https://www.bseindia.com/", timeout=15)
+    except Exception:
+        pass
+    return session
+
+
+def create_chittorgarh_session():
+    session = requests.Session()
+    session.headers.update(WEB_HEADERS)
+    try:
+        session.get("https://www.chittorgarh.com/", timeout=20)
+    except Exception:
+        pass
+    return session
+
+
+def normalize_company_name(name):
+    name = str(name).lower()
+    name = re.sub(r"\b(ipo|limited|ltd|india|private|pvt)\b", "", name)
+    name = re.sub(r"[^a-z0-9\s]", " ", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def significant_tokens(name):
+    norm = normalize_company_name(name)
+    return {w for w in norm.split() if len(w) >= 3 and w not in STOP_WORDS}
+
+
+def parse_flexible_date(val):
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return pd.NaT
+    s = str(val).strip()
+    if not s:
+        return pd.NaT
+    s_clean = re.sub(r"-{2,}", "-", s)
+    s_clean = re.sub(r"(\d{1,2})([A-Za-z]{3})-(\d{4})", r"\1-\2-\3", s_clean)
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%b %d, %Y", "%d %b %Y"):
+        try:
+            return pd.Timestamp(datetime.strptime(s_clean, fmt))
+        except Exception:
+            continue
+    return pd.to_datetime(s_clean, errors="coerce")
+
+
+def get_anchor_lockin_schedule(listing_dt):
+    if pd.isna(listing_dt):
+        return "", "", ""
+    base = pd.Timestamp(listing_dt).normalize()
+    d_30 = (base + timedelta(days=29)).strftime(DATE_FORMAT)
+    d_60 = (base + timedelta(days=89)).strftime(DATE_FORMAT)
+    d_90 = (base + timedelta(days=90)).strftime(DATE_FORMAT)
+    return d_30, d_60, d_90
+
+
+def fetch_nse_ipo_metadata(session):
+    endpoints = [
+        "https://www.nseindia.com/api/public-past-issues",
+        "https://www.nseindia.com/api/all-upcoming-issues?category=ipo",
+    ]
+    meta_by_symbol = {}
+    meta_by_name = {}
+
+    for url in endpoints:
+        try:
+            r = session.get(url, timeout=15)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            items = data if isinstance(data, list) else data.get("data", []) or data.get("result", [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                sym = str(item.get("symbol") or "").strip().upper()
+                cname = str(item.get("companyName") or item.get("comName") or item.get("issuerName") or "").strip()
+                price_raw = str(item.get("issuePrice") or item.get("cutOffPrice") or item.get("priceBand") or "")
+                nums = re.findall(r"\d+(?:\.\d+)?", price_raw.replace(",", ""))
+                issue_price = float(nums[-1]) if nums else None
+                allot_dt = parse_flexible_date(item.get("allotmentDate") or item.get("basisOfAllotmentDate") or "")
+                list_dt = parse_flexible_date(item.get("listingDate") or item.get("listDate") or "")
+
+                info = {
+                    "issue_price": issue_price,
+                    "allotment_dt": allot_dt,
+                    "listing_dt": list_dt,
+                }
+                if sym:
+                    meta_by_symbol[sym] = info
+                nk = normalize_company_name(cname)
+                if nk:
+                    meta_by_name[nk] = info
+        except Exception:
+            continue
+
+    return meta_by_symbol, meta_by_name
+
+
+def fetch_new_mainboard_ipos_after_seed(end_dt):
+    seed_cutoff = pd.Timestamp("2026-12-03").normalize()
+    if end_dt <= seed_cutoff:
+        return []
+
+    urls = [
+        "https://www.chittorgarh.com/report/ipo-listing-date-wise-in-india/81/",
+        "https://www.chittorgarh.com/report/mainboard-ipo-list-in-india-bse-nse/83/",
+    ]
+    extra = []
+    seen = set()
+    session = create_chittorgarh_session()
+
+    for url in urls:
+        try:
+            resp = session.get(url, timeout=20)
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for table in soup.find_all("table"):
+                headers_row = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
+                cat_idx = next((i for i, h in enumerate(headers_row) if "category" in h or "segment" in h), None)
+                name_idx = next((i for i, h in enumerate(headers_row) if "company" in h or "issuer" in h or "ipo" in h), 0)
+                price_idx = next((i for i, h in enumerate(headers_row) if "issue" in h or "price" in h), None)
+
+                for tr in table.find_all("tr")[1:]:
+                    cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                    if len(cols) <= name_idx:
+                        continue
+                    if cat_idx is not None and cat_idx < len(cols) and "sme" in cols[cat_idx].lower():
+                        continue
+                    company = re.sub(r"\s+IPO\s*$", "", cols[name_idx], flags=re.IGNORECASE).strip()
+                    if not company:
+                        continue
+                    list_dt = pd.NaT
+                    for c in cols:
+                        dt_try = parse_flexible_date(c)
+                        if pd.notna(dt_try) and (seed_cutoff < dt_try <= end_dt):
+                            list_dt = dt_try
+                            break
+                    if pd.isna(list_dt):
+                        continue
+                    issue_price = None
+                    if price_idx is not None and price_idx < len(cols):
+                        nums = re.findall(r"\d+(?:\.\d+)?", cols[price_idx].replace(",", ""))
+                        if nums:
+                            issue_price = float(nums[-1])
+                    key = (normalize_company_name(company), list_dt.strftime("%Y-%m-%d"))
+                    if key not in seen:
+                        seen.add(key)
+                        extra.append((company, list_dt.strftime(DATE_FORMAT), issue_price, "", ""))
+        except Exception:
+            continue
+
+    return extra
+
+
+def download_nse_bhavcopy_for_date(dt):
+    date_str = dt.strftime("%Y%m%d")
+    url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{date_str}_F_0000.csv.zip"
+    try:
+        resp = requests.get(url, headers={"User-Agent": DEFAULT_UA}, timeout=15)
+        if resp.status_code != 200:
+            return None
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            csv_name = zf.namelist()[0]
+            with zf.open(csv_name) as f:
+                df = pd.read_csv(f)
+                df.columns = [c.strip() for c in df.columns]
+                price_dict = {}
+                for _, r in df.iterrows():
+                    sym = str(r.get("TckrSymb", "")).strip().upper()
+                    opn = pd.to_numeric(r.get("OpnPric"), errors="coerce")
+                    cls = pd.to_numeric(r.get("ClsPric"), errors="coerce")
+                    prev_cls = pd.to_numeric(r.get("PrvsClsgPric"), errors="coerce")
+                    if sym and pd.notna(opn) and pd.notna(cls):
+                        price_dict[sym] = {
+                            "open": round(float(opn), 2),
+                            "close": round(float(cls), 2),
+                            "prev_close": round(float(prev_cls), 2) if pd.notna(prev_cls) else None,
+                        }
+                return price_dict
+    except Exception:
+        return None
+
+
+def download_bse_bhavcopy_for_date(bse_session, dt):
+    yyyymmdd = dt.strftime("%Y%m%d")
+    ddmmyy = dt.strftime("%d%m%y")
+    candidate_urls = [
+        f"https://www.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{yyyymmdd}_F_0000.CSV",
+        f"https://beta.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{yyyymmdd}_F_0000.CSV",
+        f"https://www.bseindia.com/download/BhavCopy/Equity/EQ_ISINCODE_{ddmmyy}.csv",
+    ]
+    for url in candidate_urls:
+        try:
+            resp = bse_session.get(url, timeout=15)
+            if resp.status_code != 200 or len(resp.text) < 200:
+                continue
+            df = pd.read_csv(StringIO(resp.text))
+            df.columns = [c.strip().upper() for c in df.columns]
+
+            name_col = next((c for c in ["FININSTRMNM", "SC_NAME", "SECURITY NAME", "NAME"] if c in df.columns), None)
+            code_col = next((c for c in ["FININSTRMID", "SC_CODE", "SCRIP CODE"] if c in df.columns), None)
+            group_col = next((c for c in ["SCTYSRS", "SC_GROUP", "GROUP"] if c in df.columns), None)
+            open_col = next((c for c in ["OPNPRIC", "OPEN", "OPEN PRICE"] if c in df.columns), None)
+            close_col = next((c for c in ["CLSPRIC", "CLOSE", "CLOSE PRICE", "LAST"] if c in df.columns), None)
+            prev_col = next((c for c in ["PRVSCLSGPRIC", "PREVCLOSE", "PREV CLOSE"] if c in df.columns), None)
+
+            if not (open_col and close_col and (name_col or code_col)):
+                continue
+
+            bse_map = {}
+            for _, r in df.iterrows():
+                grp_val = str(r.get(group_col, "")).strip().upper() if group_col else ""
+                if grp_val in {"M", "MT", "MS", "ST"}:
+                    continue
+                opn = pd.to_numeric(r.get(open_col), errors="coerce")
+                cls = pd.to_numeric(r.get(close_col), errors="coerce")
+                prev_cls = pd.to_numeric(r.get(prev_col), errors="coerce") if prev_col else None
+                if pd.isna(opn) or pd.isna(cls):
+                    continue
+                raw_name = str(r.get(name_col, "")).strip() if name_col else ""
+                code_val = str(r.get(code_col, "")).strip().upper() if code_col else ""
+                norm_name = normalize_company_name(raw_name)
+                entry = {
+                    "open": round(float(opn), 2),
+                    "close": round(float(cls), 2),
+                    "prev_close": round(float(prev_cls), 2) if (prev_cls is not None and pd.notna(prev_cls)) else None,
+                    "code": code_val,
+                    "name": raw_name,
+                    "tokens": significant_tokens(raw_name),
+                }
+                if norm_name:
+                    bse_map[norm_name] = entry
+                if code_val:
+                    bse_map[f"CODE:{code_val}"] = entry
+            if bse_map:
+                return bse_map
+        except Exception:
+            continue
+    return None
+
+
+def get_two_latest_bhavcopy_maps(bse_session):
+    nse_snapshots = []
+    bse_snapshots = []
+
+    for offset in range(0, 12):
+        check_dt = datetime.now() - timedelta(days=offset)
+        if check_dt.weekday() >= 5:
+            continue
+        if len(nse_snapshots) < 2:
+            nmap = download_nse_bhavcopy_for_date(check_dt)
+            if nmap:
+                nse_snapshots.append((nmap, check_dt))
+        if len(bse_snapshots) < 2:
+            bmap = download_bse_bhavcopy_for_date(bse_session, check_dt)
+            if bmap:
+                bse_snapshots.append((bmap, check_dt))
+        if len(nse_snapshots) >= 2 and len(bse_snapshots) >= 2:
+            break
+
+    latest_nse = nse_snapshots[0][0] if len(nse_snapshots) >= 1 else {}
+    prev_nse = nse_snapshots[1][0] if len(nse_snapshots) >= 2 else {}
+    latest_bse = bse_snapshots[0][0] if len(bse_snapshots) >= 1 else {}
+    prev_bse = bse_snapshots[1][0] if len(bse_snapshots) >= 2 else {}
+    return latest_nse, prev_nse, latest_bse, prev_bse
+
+
+def fetch_nse_quote_prices(session, symbol):
+    if not symbol:
+        return None, None
+    try:
+        url = f"https://www.nseindia.com/api/quote-equity?symbol={requests.utils.quote(symbol)}"
+        r = session.get(url, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            price_info = data.get("priceInfo", {})
+            last_price = price_info.get("lastPrice") or price_info.get("close")
+            prev_close = price_info.get("previousClose")
+            cmp_val = round(float(last_price), 2) if last_price is not None else None
+            prev_val = round(float(prev_close), 2) if prev_close is not None else None
+            return cmp_val, prev_val
+    except Exception:
+        pass
+    return None, None
+
+
+def fetch_bse_quote_prices(bse_session, scrip_code):
+    if not scrip_code:
+        return None, None
+    try:
+        url = f"https://api.bseindia.com/BseIndiaAPI/api/getScripHeaderData/w?Debtflag=&scripcode={scrip_code}&seriesid="
+        r = bse_session.get(url, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            curr = data.get("CurrRate", {})
+            ltp = pd.to_numeric(curr.get("LTP"), errors="coerce")
+            prev = pd.to_numeric(curr.get("PrevClose"), errors="coerce")
+            cmp_val = round(float(ltp), 2) if pd.notna(ltp) and ltp > 0 else None
+            prev_val = round(float(prev), 2) if pd.notna(prev) and prev > 0 else None
+            return cmp_val, prev_val
+    except Exception:
+        pass
+    return None, None
+
+
+def match_bse_bhav_entry(company_name, bse_map, bse_code=None):
+    if not bse_map:
+        return None
+    q = normalize_company_name(company_name)
+    q_tokens = significant_tokens(company_name)
+    if q:
+        if q in bse_map:
+            return bse_map[q]
+        for key, val in bse_map.items():
+            if key.startswith("CODE:"):
+                continue
+            if len(q) >= 7 and (q in key or key in q):
+                return val
+            e_tokens = val.get("tokens") or set()
+            if q_tokens and e_tokens and len(q_tokens) >= 2 and q_tokens.issubset(e_tokens):
+                return val
+    if bse_code and f"CODE:{bse_code}" in bse_map:
+        return bse_map[f"CODE:{bse_code}"]
+    return None
+
+
+def calc_pct_change(current_val, base_val):
+    if current_val in ("", None) or base_val in ("", None):
+        return ""
+    try:
+        c = float(current_val)
+        b = float(base_val)
+        if b == 0:
+            return ""
+        return round(((c - b) / b) * 100, 2)
+    except Exception:
+        return ""
+
+
+def clear_existing_tables_and_rules(spreadsheet, worksheet):
+    sheet_id = worksheet.id
+    meta = spreadsheet.fetch_sheet_metadata({"includeGridData": False})
+    table_delete_requests = []
+    existing_rule_count = 0
+
+    for sh in meta.get("sheets", []):
+        props = sh.get("properties", {})
+        if props.get("sheetId") == sheet_id:
+            for tbl in sh.get("tables", []):
+                tbl_id = tbl.get("tableId")
+                if tbl_id:
+                    table_delete_requests.append({"deleteTable": {"tableId": tbl_id}})
+            existing_rule_count = len(sh.get("conditionalFormats", []))
+            break
+
+    if table_delete_requests:
+        try:
+            spreadsheet.batch_update({"requests": table_delete_requests})
+        except Exception:
+            pass
+
+    for idx in range(existing_rule_count - 1, -1, -1):
+        try:
+            spreadsheet.batch_update({
+                "requests": [{
+                    "deleteConditionalFormatRule": {
+                        "sheetId": sheet_id,
+                        "index": idx,
+                    }
+                }]
+            })
+        except Exception:
+            pass
+
+
+def apply_formatting_and_table(spreadsheet, worksheet, headers, num_rows, num_cols):
+    sheet_id = worksheet.id
+    end_row_index = max(num_rows + 1, 2)
+
+    pos_format = {
+        "backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.87},
+        "textFormat": {
+            "foregroundColor": {"red": 0.06, "green": 0.40, "blue": 0.14},
+            "bold": True,
+        },
+    }
+    neg_format = {
+        "backgroundColor": {"red": 0.99, "green": 0.86, "blue": 0.86},
+        "textFormat": {
+            "foregroundColor": {"red": 0.60, "green": 0.08, "blue": 0.08},
+            "bold": True,
+        },
+    }
+
+    gain_rules = []
+    rule_idx = 0
+    for col_idx in (6, 10):  # Column G (Listing Gain %) and Column K (Current Gain %)
+        col_range = {
+            "sheetId": sheet_id,
+            "startRowIndex": 1,
+            "endRowIndex": end_row_index,
+            "startColumnIndex": col_idx,
+            "endColumnIndex": col_idx + 1,
+        }
+        gain_rules.append({
+            "addConditionalFormatRule": {
+                "rule": {
+                    "ranges": [col_range],
+                    "booleanRule": {
+                        "condition": {
+                            "type": "NUMBER_GREATER",
+                            "values": [{"userEnteredValue": "0"}],
+                        },
+                        "format": pos_format,
+                    },
+                },
+                "index": rule_idx,
+            }
+        })
+        rule_idx += 1
+        gain_rules.append({
+            "addConditionalFormatRule": {
+                "rule": {
+                    "ranges": [col_range],
+                    "booleanRule": {
+                        "condition": {
+                            "type": "NUMBER_LESS",
+                            "values": [{"userEnteredValue": "0"}],
+                        },
+                        "format": neg_format,
+                    },
+                },
+                "index": rule_idx,
+            }
+        })
+        rule_idx += 1
+
+    column_props = [
+        {"columnIndex": i, "columnName": str(col_name)}
+        for i, col_name in enumerate(headers)
+    ]
+
+    table_request = {
+        "addTable": {
+            "table": {
+                "name": "Mainboard_IPOs_Table",
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": end_row_index,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "columnProperties": column_props,
+                "rowsProperties": {
+                    "headerColorStyle": {
+                        "rgbColor": {"red": 0.11, "green": 0.27, "blue": 0.49}
+                    },
+                    "firstBandColorStyle": {
+                        "rgbColor": {"red": 1.0, "green": 1.0, "blue": 1.0}
+                    },
+                    "secondBandColorStyle": {
+                        "rgbColor": {"red": 0.96, "green": 0.98, "blue": 1.0}
+                    },
+                },
+            }
+        }
+    }
+
+    try:
+        spreadsheet.batch_update({"requests": gain_rules + [table_request]})
+    except Exception:
+        spreadsheet.batch_update({"requests": gain_rules})
+
+
+def write_df_to_tab(spreadsheet, tab_name, df):
+    try:
+        worksheet = spreadsheet.worksheet(tab_name)
+    except gspread.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title=tab_name, rows="500", cols="20")
+
+    clean_df = df.fillna("")
+    headers = clean_df.columns.tolist()
+    rows_to_write = [headers] + clean_df.values.tolist()
+
+    clear_existing_tables_and_rules(spreadsheet, worksheet)
+
+    worksheet.clear()
+    worksheet.update(range_name="A1", values=rows_to_write, value_input_option="RAW")
+    apply_formatting_and_table(spreadsheet, worksheet, headers, len(clean_df), len(headers))
+
+
+def main():
+    start_dt = pd.Timestamp(START_DATE_STR).normalize()
+    end_dt = pd.Timestamp(datetime.now().date()).normalize()
+
+    nse_session = create_nse_session()
+    bse_session = create_bse_session()
+
+    meta_by_sym, meta_by_name = fetch_nse_ipo_metadata(nse_session)
+    extra_ipos = fetch_new_mainboard_ipos_after_seed(end_dt)
+
+    all_ipo_items = list(SEED_MAINBOARD_IPOS) + extra_ipos
+    seen = set()
+    ipo_list = []
+
+    for row_item in all_ipo_items:
+        cname = row_item[0]
+        list_str = row_item[1]
+        seed_price = row_item[2] if len(row_item) > 2 else None
+        bse_code = row_item[3] if len(row_item) > 3 else ""
+        nse_sym = row_item[4] if len(row_item) > 4 else ""
+
+        list_dt = parse_flexible_date(list_str)
+        if pd.isna(list_dt) or not (start_dt <= list_dt <= end_dt):
+            continue
+        nk = normalize_company_name(cname)
+        key = (nk, list_dt.strftime("%Y-%m-%d"))
+        if key in seen:
+            continue
+        seen.add(key)
+        ipo_list.append({
+            "company_name": cname,
+            "norm_name": nk,
+            "listing_dt": list_dt,
+            "seed_price": seed_price,
+            "bse_code": str(bse_code).strip(),
+            "nse_symbol": str(nse_sym).strip().upper(),
+        })
+
+    print(f"Tracking {len(ipo_list)} Mainboard IPOs from {START_DATE_STR} to {end_dt.strftime('%Y-%m-%d')}.")
+
+    nse_listing_cache = {}
+    bse_listing_cache = {}
+    latest_nse, prev_nse, latest_bse, prev_bse = get_two_latest_bhavcopy_maps(bse_session)
+
+    output_rows = []
+
+    for item in ipo_list:
+        cname = item["company_name"]
+        nk = item["norm_name"]
+        listing_dt = item["listing_dt"]
+        nse_sym = item["nse_symbol"]
+        bse_code = item["bse_code"]
+
+        ipo_price = item["seed_price"]
+
+        if nse_sym and nse_sym in meta_by_sym and ipo_price is None:
+            ipo_price = meta_by_sym[nse_sym]["issue_price"]
+        if nk in meta_by_name and ipo_price is None:
+            ipo_price = meta_by_name[nk]["issue_price"]
+
+        iso_date_key = listing_dt.strftime("%Y-%m-%d")
+        if iso_date_key not in nse_listing_cache:
+            nse_listing_cache[iso_date_key] = download_nse_bhavcopy_for_date(listing_dt) or {}
+            time.sleep(0.1)
+        if iso_date_key not in bse_listing_cache:
+            bse_listing_cache[iso_date_key] = download_bse_bhavcopy_for_date(bse_session, listing_dt) or {}
+            time.sleep(0.1)
+
+        open_p = ""
+        close_p = ""
+        today_close = ""
+        yesterday_close = ""
+
+        if nse_sym and bse_code:
+            exchange_tag = f"NSE:{nse_sym} / BSE:{bse_code}"
+        elif nse_sym:
+            exchange_tag = f"NSE:{nse_sym}"
+        elif bse_code:
+            exchange_tag = f"BSE:{bse_code}"
+        else:
+            exchange_tag = "Mainboard"
+
+        if nse_sym:
+            list_px = nse_listing_cache[iso_date_key].get(nse_sym)
+            if list_px:
+                open_p, close_p = list_px["open"], list_px["close"]
+
+            if nse_sym in latest_nse:
+                today_close = latest_nse[nse_sym]["close"]
+            if nse_sym in prev_nse:
+                yesterday_close = prev_nse[nse_sym]["close"]
+            elif nse_sym in latest_nse and latest_nse[nse_sym].get("prev_close") is not None:
+                yesterday_close = latest_nse[nse_sym]["prev_close"]
+
+            if today_close == "" or yesterday_close == "":
+                live_cmp, live_prev = fetch_nse_quote_prices(nse_session, nse_sym)
+                if today_close == "" and live_cmp is not None:
+                    today_close = live_cmp
+                if yesterday_close == "" and live_prev is not None:
+                    yesterday_close = live_prev
+
+        if open_p == "" or close_p == "" or today_close == "" or yesterday_close == "":
+            bse_list_m = match_bse_bhav_entry(cname, bse_listing_cache[iso_date_key], bse_code)
+            bse_lat_m = match_bse_bhav_entry(cname, latest_bse, bse_code)
+            bse_prv_m = match_bse_bhav_entry(cname, prev_bse, bse_code)
+
+            if open_p == "" and bse_list_m:
+                open_p = bse_list_m["open"]
+            if close_p == "" and bse_list_m:
+                close_p = bse_list_m["close"]
+            if today_close == "" and bse_lat_m:
+                today_close = bse_lat_m["close"]
+            if yesterday_close == "":
+                if bse_prv_m:
+                    yesterday_close = bse_prv_m["close"]
+                elif bse_lat_m and bse_lat_m.get("prev_close") is not None:
+                    yesterday_close = bse_lat_m["prev_close"]
+
+            if (today_close == "" or yesterday_close == "") and bse_code:
+                b_cmp, b_prev = fetch_bse_quote_prices(bse_session, bse_code)
+                if today_close == "" and b_cmp is not None:
+                    today_close = b_cmp
+                if yesterday_close == "" and b_prev is not None:
+                    yesterday_close = b_prev
+
+        if today_close == "" and close_p != "":
+            today_close = close_p
+
+        ipo_val = round(float(ipo_price), 2) if pd.notna(ipo_price) and ipo_price is not None else ""
+        listing_gain_pct = calc_pct_change(close_p, ipo_val)
+        today_vs_prev_pct = calc_pct_change(today_close, yesterday_close)
+        current_gain_pct = calc_pct_change(today_close, ipo_val)
+        anchor_50_end, anchor_rem_50_end, window_90_end = get_anchor_lockin_schedule(listing_dt)
+
+        output_rows.append({
+            "_sort_dt": listing_dt,
+            "Company Name": cname,
+            "Exchange / Symbol": exchange_tag,
+            "IPO Price": ipo_val,
+            "Listing Date": listing_dt.strftime(DATE_FORMAT),
+            "IPO Listing Day Open Price": open_p,
+            "IPO Listing Day Closure Price": close_p,
+            "Listing Gain %": listing_gain_pct,
+            "Today's Close": today_close,
+            "Yesterday's Close": yesterday_close,
+            "Today vs Yesterday %": today_vs_prev_pct,
+            "Current Gain %": current_gain_pct,
+            "Anchor 50% Lock-in End Date": anchor_50_end,
+            "Anchor Remaining 50% Lock-in End Date": anchor_rem_50_end,
+            "90-Day Window End Date": window_90_end,
+        })
+
+    columns = [
+        "Company Name",
+        "Exchange / Symbol",
+        "IPO Price",
+        "Listing Date",
+        "IPO Listing Day Open Price",
+        "IPO Listing Day Closure Price",
+        "Listing Gain %",
+        "Today's Close",
+        "Yesterday's Close",
+        "Today vs Yesterday %",
+        "Current Gain %",
+        "Anchor 50% Lock-in End Date",
+        "Anchor Remaining 50% Lock-in End Date",
+        "90-Day Window End Date",
+    ]
+
+    df_main = pd.DataFrame(output_rows)
+    if not df_main.empty:
+        df_main = df_main.sort_values(by=["_sort_dt", "Company Name"], ascending=[False, True])[columns]
+    else:
+        df_main = pd.DataFrame(columns=columns)
+
+    print(f"Exported {len(df_main)} Mainboard IPOs to '{MAINBOARD_TAB_NAME}'.")
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    raw_secret = os.environ.get("GCP_SERVICE_ACCOUNT_JSON")
+    if raw_secret:
+        creds = Credentials.from_service_account_info(json.loads(raw_secret), scopes=scopes)
+    else:
+        creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=scopes)
+
+    client = gspread.authorize(creds)
+    spreadsheet = client.open(GOOGLE_SHEET_NAME)
+    write_df_to_tab(spreadsheet, MAINBOARD_TAB_NAME, df_main)
+
+    date_tag = end_dt.strftime("%Y-%m-%d")
+    csv_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.csv"
+    xlsx_filename = f"{MAINBOARD_TAB_NAME}_{date_tag}.xlsx"
+
+    df_main.to_csv(csv_filename, index=False)
+    with pd.ExcelWriter(xlsx_filename, engine="openpyxl") as writer:
+        df_main.to_excel(writer, sheet_name=MAINBOARD_TAB_NAME, index=False)
+
+    print(f"Saved local exports: {csv_filename} and {xlsx_filename}")
+
+
+if __name__ == "__main__":
+    main()
